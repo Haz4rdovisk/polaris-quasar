@@ -29,9 +29,9 @@ if [[ "$KV_QUALITY" == "1" ]]; then
 else
     CTK="q4_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-4544}"
+    CACHE_MIB="${CACHE_MIB:-4416}"
 fi
-GTT_MIB="${GTT_MIB:-6656}"
+GTT_MIB="${GTT_MIB:-6144}"
 
 for f in "$BIN_DIR/llama-server" "$MODEL" "$PLE"; do
     if [[ ! -r "$f" ]]; then
@@ -84,6 +84,7 @@ exec "$BIN_DIR/llama-server" \
     -lzm on \
     -ot 'token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU' \
     --poll 100 \
+    --cache-ram 512 \
     --spec-type draft-mtp \
     --spec-draft-n-max "$MTP_DRAFT" \
     --spec-draft-p-min "$MTP_PMIN" \

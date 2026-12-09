@@ -84,6 +84,7 @@ exec "$BIN_DIR/llama-server" \
     -lzm on \
     -ot 'token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU' \
     --poll 100 \
+    --cache-ram 512 \
     --spec-type draft-mtp \
     --spec-draft-n-max "$MTP_DRAFT" \
     --spec-draft-p-min "$MTP_PMIN" \
