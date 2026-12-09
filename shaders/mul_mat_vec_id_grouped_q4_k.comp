@@ -1,0 +1,326 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#if USE_SUBGROUP_ADD || USE_SUBGROUP_ADD_NO_SHMEM || HALF_WAVE_K2
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#ifdef HALF_WAVE_K2
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+
+#include "types.glsl"
+
+#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+
+#define GROUPED_BN 4
+
+layout (binding = 0) readonly buffer A { A_TYPE data_a[]; };
+layout (binding = 0) readonly buffer A_PACKED16 { A_TYPE_PACKED16 data_a_packed16[]; };
+layout (binding = 0) readonly buffer A_PACKED32 { A_TYPE_PACKED32 data_a_packed32[]; };
+
+layout (binding = 1) readonly buffer B { B_TYPE data_b[]; };
+layout (binding = 1) readonly buffer BV4 { B_TYPEV4 data_b_v4[]; };
+
+layout (binding = 2) writeonly buffer D { D_TYPE data_d[]; };
+layout (binding = 3) readonly buffer Fuse0 { D_TYPE data_fuse0[]; };
+layout (binding = 4) readonly buffer Fuse1 { D_TYPE data_fuse1[]; };
+layout (binding = 5) readonly buffer IDS_MAP { uint data_ids_map[]; };
+
+layout (push_constant) uniform parameter
+{
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+
+    uint fusion_flags;
+
+    uint nei0;
+    uint ne11;
+    uint row_ids_offset;
+    uint nbi1;
+} p;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 64;
+layout (constant_id = 1) const uint NUM_ROWS = 4;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
+
+FLOAT_TYPE temp[GROUPED_BN][NUM_ROWS];
+uint b_off[GROUPED_BN];
+uint d_off[GROUPED_BN];
+
+#if !defined(USE_SUBGROUP_ADD_NO_SHMEM) && !defined(HALF_WAVE_K2)
+shared FLOAT_TYPE tmpsh[GROUPED_BN][NUM_ROWS][BLOCK_SIZE];
+#endif
+
+void calc_superblock(const uint a_offset, const uint n_valid, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y1_idx = i * QUANT_K + y_offset;
+    const uint y2_idx = y1_idx + 128;
+
+    // Hoist j == 0 into registers; remaining columns (n_valid > 1) hit 100% L1 cache, keeping VGPRs ~62 (4 waves/SIMD on Polaris).
+    const uint bo0_1 = (b_off[0] + y1_idx) / 4;
+    const uint bo0_2 = (b_off[0] + y2_idx) / 4;
+    const vec4 by10_0  = vec4(data_b_v4[bo0_1    ]);
+    const vec4 by132_0 = vec4(data_b_v4[bo0_1 + 8]);
+    const vec4 by20_0  = vec4(data_b_v4[bo0_2    ]);
+    const vec4 by232_0 = vec4(data_b_v4[bo0_2 + 8]);
+    const FLOAT_TYPE s10_0  = (FLOAT_TYPE(by10_0.x)  + FLOAT_TYPE(by10_0.y))  + (FLOAT_TYPE(by10_0.z)  + FLOAT_TYPE(by10_0.w));
+    const FLOAT_TYPE s132_0 = (FLOAT_TYPE(by132_0.x) + FLOAT_TYPE(by132_0.y)) + (FLOAT_TYPE(by132_0.z) + FLOAT_TYPE(by132_0.w));
+    const FLOAT_TYPE s20_0  = (FLOAT_TYPE(by20_0.x)  + FLOAT_TYPE(by20_0.y))  + (FLOAT_TYPE(by20_0.z)  + FLOAT_TYPE(by20_0.w));
+    const FLOAT_TYPE s232_0 = (FLOAT_TYPE(by232_0.x) + FLOAT_TYPE(by232_0.y)) + (FLOAT_TYPE(by232_0.z) + FLOAT_TYPE(by232_0.w));
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib0 = a_offset + (first_row + n) * num_blocks_per_row;
+        const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ib0 + i].dm);
+
+        const uint32_t scale0_u32 = data_a_packed16[ib0 + i].scales[v_im    ];
+        const uint32_t scale4_u32 = data_a_packed16[ib0 + i].scales[v_im + 2];
+        const uint32_t scale8_u32 = data_a_packed16[ib0 + i].scales[v_im + 4];
+
+        const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+        const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
+        const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F));
+        const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
+
+        const FLOAT_TYPE sc0 = scale_0_4_l_f.x;
+        const FLOAT_TYPE sc1 = scale_0_4_l_f.y;
+        const FLOAT_TYPE sc2 = scale_0_4_l_f.z;
+        const FLOAT_TYPE sc3 = scale_0_4_l_f.w;
+        const FLOAT_TYPE sc4 = scale8_f.x;
+        const FLOAT_TYPE sc5 = scale8_f.y;
+        const FLOAT_TYPE sc6 = scale8_f.z;
+        const FLOAT_TYPE sc7 = scale8_f.w;
+
+        const uint32_t qs0_u32  = data_a_packed32[ib0 + i].qs[q_offset / 4     ];
+        const uint32_t qs64_u32 = data_a_packed32[ib0 + i].qs[q_offset / 4 + 16];
+
+        const vec4 qs0_lo4  = vec4(unpack8( qs0_u32       & 0x0F0F0F0F));
+        const vec4 qs64_lo4 = vec4(unpack8( qs64_u32      & 0x0F0F0F0F));
+        const vec4 qs0_hi4  = vec4(unpack8((qs0_u32  >> 4) & 0x0F0F0F0F));
+        const vec4 qs64_hi4 = vec4(unpack8((qs64_u32 >> 4) & 0x0F0F0F0F));
+
+        const FLOAT_TYPE q4_0  = qs0_lo4.x;
+        const FLOAT_TYPE q4_1  = qs0_lo4.y;
+        const FLOAT_TYPE q4_2  = qs0_lo4.z;
+        const FLOAT_TYPE q4_3  = qs0_lo4.w;
+        const FLOAT_TYPE q4_4  = qs0_hi4.x;
+        const FLOAT_TYPE q4_5  = qs0_hi4.y;
+        const FLOAT_TYPE q4_6  = qs0_hi4.z;
+        const FLOAT_TYPE q4_7  = qs0_hi4.w;
+        const FLOAT_TYPE q4_8  = qs64_lo4.x;
+        const FLOAT_TYPE q4_9  = qs64_lo4.y;
+        const FLOAT_TYPE q4_10 = qs64_lo4.z;
+        const FLOAT_TYPE q4_11 = qs64_lo4.w;
+        const FLOAT_TYPE q4_12 = qs64_hi4.x;
+        const FLOAT_TYPE q4_13 = qs64_hi4.y;
+        const FLOAT_TYPE q4_14 = qs64_hi4.z;
+        const FLOAT_TYPE q4_15 = qs64_hi4.w;
+
+        // Column 0 (unconditional, hoisted)
+        {
+            const FLOAT_TYPE sx = fma(FLOAT_TYPE(by10_0.x),  q4_0,  fma(FLOAT_TYPE(by10_0.y),  q4_1,  fma(FLOAT_TYPE(by10_0.z),  q4_2,  FLOAT_TYPE(by10_0.w)  * q4_3)));
+            const FLOAT_TYPE sy = fma(FLOAT_TYPE(by132_0.x), q4_4,  fma(FLOAT_TYPE(by132_0.y), q4_5,  fma(FLOAT_TYPE(by132_0.z), q4_6,  FLOAT_TYPE(by132_0.w) * q4_7)));
+            const FLOAT_TYPE sz = fma(FLOAT_TYPE(by20_0.x),  q4_8,  fma(FLOAT_TYPE(by20_0.y),  q4_9,  fma(FLOAT_TYPE(by20_0.z),  q4_10, FLOAT_TYPE(by20_0.w)  * q4_11)));
+            const FLOAT_TYPE sw = fma(FLOAT_TYPE(by232_0.x), q4_12, fma(FLOAT_TYPE(by232_0.y), q4_13, fma(FLOAT_TYPE(by232_0.z), q4_14, FLOAT_TYPE(by232_0.w) * q4_15)));
+            const FLOAT_TYPE smin = fma(s10_0, sc2, fma(s132_0, sc3, fma(s20_0, sc6, s232_0 * sc7)));
+            temp[0][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[0][n]));
+        }
+
+        // Columns 1 .. n_valid - 1 (uniform scalar branch on n_valid)
+        for (uint j = 1; j < n_valid; ++j) {
+            const uint bo1 = (b_off[j] + y1_idx) / 4;
+            const uint bo2 = (b_off[j] + y2_idx) / 4;
+            const vec4 by10  = vec4(data_b_v4[bo1    ]);
+            const vec4 by132 = vec4(data_b_v4[bo1 + 8]);
+            const vec4 by20  = vec4(data_b_v4[bo2    ]);
+            const vec4 by232 = vec4(data_b_v4[bo2 + 8]);
+            const FLOAT_TYPE s10  = (FLOAT_TYPE(by10.x)  + FLOAT_TYPE(by10.y))  + (FLOAT_TYPE(by10.z)  + FLOAT_TYPE(by10.w));
+            const FLOAT_TYPE s132 = (FLOAT_TYPE(by132.x) + FLOAT_TYPE(by132.y)) + (FLOAT_TYPE(by132.z) + FLOAT_TYPE(by132.w));
+            const FLOAT_TYPE s20  = (FLOAT_TYPE(by20.x)  + FLOAT_TYPE(by20.y))  + (FLOAT_TYPE(by20.z)  + FLOAT_TYPE(by20.w));
+            const FLOAT_TYPE s232 = (FLOAT_TYPE(by232.x) + FLOAT_TYPE(by232.y)) + (FLOAT_TYPE(by232.z) + FLOAT_TYPE(by232.w));
+
+            const FLOAT_TYPE sx = fma(FLOAT_TYPE(by10.x),  q4_0,  fma(FLOAT_TYPE(by10.y),  q4_1,  fma(FLOAT_TYPE(by10.z),  q4_2,  FLOAT_TYPE(by10.w)  * q4_3)));
+            const FLOAT_TYPE sy = fma(FLOAT_TYPE(by132.x), q4_4,  fma(FLOAT_TYPE(by132.y), q4_5,  fma(FLOAT_TYPE(by132.z), q4_6,  FLOAT_TYPE(by132.w) * q4_7)));
+            const FLOAT_TYPE sz = fma(FLOAT_TYPE(by20.x),  q4_8,  fma(FLOAT_TYPE(by20.y),  q4_9,  fma(FLOAT_TYPE(by20.z),  q4_10, FLOAT_TYPE(by20.w)  * q4_11)));
+            const FLOAT_TYPE sw = fma(FLOAT_TYPE(by232.x), q4_12, fma(FLOAT_TYPE(by232.y), q4_13, fma(FLOAT_TYPE(by232.z), q4_14, FLOAT_TYPE(by232.w) * q4_15)));
+            const FLOAT_TYPE smin = fma(s10, sc2, fma(s132, sc3, fma(s20, sc6, s232 * sc7)));
+            temp[j][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[j][n]));
+        }
+    }
+}
+
+void store_outputs(const uint expert_id, const uint n_valid, const uint first_row, const uint num_rows) {
+    for (uint j = 0; j < n_valid; ++j) {
+        for (uint n = 0; n < num_rows; ++n) {
+            FLOAT_TYPE v = temp[j][n];
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE) != 0) {
+                v *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(first_row + n)]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                v += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + n]);
+            }
+            data_d[d_off[j] + first_row + n] = D_TYPE(v);
+        }
+    }
+}
+
+void main() {
+    const uint tile_idx = gl_WorkGroupID.y;
+    const uint total_tiles = data_ids_map[0];
+    if (tile_idx >= total_tiles) {
+        return;
+    }
+
+    const uint expert_id = data_ids_map[1 + 2 * tile_idx];
+    const uint n_valid   = data_ids_map[1 + 2 * tile_idx + 1];
+    if (n_valid == 0u) {
+        return;
+    }
+
+    [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+        if (j < n_valid) {
+            const uint packed = data_ids_map[p.row_ids_offset + tile_idx * GROUPED_BN + j];
+            const uint tok  = packed >> 16;
+            const uint slot = packed & 0xFFFFu;
+            b_off[j] = (slot % p.ne11) * p.stride_b + tok * p.batch_stride_b;
+            d_off[j] = slot * p.stride_d + tok * p.batch_stride_d;
+        } else {
+            b_off[j] = 0u;
+            d_off[j] = 0u;
+        }
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            temp[j][r] = FLOAT_TYPE(0);
+        }
+    }
+
+    const uint a_offset = expert_id * (p.batch_stride_a / QUANT_K);
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint tid = gl_LocalInvocationID.x;
+
+#ifdef HALF_WAVE_K2
+    const uint half_id   = tid >> 5;
+    const uint local_tid = tid & 31u;
+    const uint wg_row_base = (2u * NUM_ROWS) * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint first_row = wg_row_base + half_id * NUM_ROWS;
+    const uint num_rows  = (first_row < p.stride_d) ? min(NUM_ROWS, p.stride_d - first_row) : 0u;
+
+    const uint it_size = 2u;
+    const uint itid    = local_tid & 15u;
+    const uint ix      = local_tid >> 4;
+#else
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    const uint num_rows = min(NUM_ROWS, p.stride_d - first_row);
+
+    const uint it_size = gl_WorkGroupSize.x / 16u;
+    const uint itid    = tid % 16u;
+    const uint ix      = tid / 16u;
+#endif
+
+    const uint il = itid / 4u;
+    const uint ir = itid - 4u * il;
+    const uint v_im = il / 2u;
+    const uint v_in = il % 2u;
+    const uint l0 = 4u * (2u * ir + v_in);
+    const uint q_offset = 32u * v_im + l0;
+    const uint y_offset = 64u * v_im + l0;
+
+    if (num_rows == NUM_ROWS) {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size) {
+            calc_superblock(a_offset, n_valid, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, NUM_ROWS);
+        }
+    } else if (num_rows > 0u) {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size) {
+            calc_superblock(a_offset, n_valid, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+        }
+    }
+
+#ifdef HALF_WAVE_K2
+    for (uint j = 0; j < n_valid; ++j) {
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            temp[j][r] = subgroupClusteredAdd(temp[j][r], 32u);
+        }
+    }
+    if (local_tid == 0u && num_rows > 0u) {
+        store_outputs(expert_id, n_valid, first_row, num_rows);
+    }
+#elif defined(USE_SUBGROUP_ADD_NO_SHMEM)
+    for (uint j = 0; j < n_valid; ++j) {
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            temp[j][r] = subgroupAdd(temp[j][r]);
+        }
+    }
+    if (tid == 0u) {
+        store_outputs(expert_id, n_valid, first_row, num_rows);
+    }
+#elif defined(USE_SUBGROUP_ADD)
+    for (uint j = 0; j < n_valid; ++j) {
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            temp[j][r] = subgroupAdd(temp[j][r]);
+        }
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        for (uint j = 0; j < n_valid; ++j) {
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                tmpsh[j][r][gl_SubgroupID] = temp[j][r];
+            }
+        }
+    }
+    barrier();
+    if (tid == 0u) {
+        for (uint j = 0; j < n_valid; ++j) {
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                FLOAT_TYPE acc = FLOAT_TYPE(0);
+                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                    acc += tmpsh[j][r][s];
+                }
+                temp[j][r] = acc;
+            }
+        }
+        store_outputs(expert_id, n_valid, first_row, num_rows);
+    }
+#else
+    for (uint j = 0; j < n_valid; ++j) {
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            tmpsh[j][r][tid] = temp[j][r];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            for (uint j = 0; j < n_valid; ++j) {
+                [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                    tmpsh[j][r][tid] += tmpsh[j][r][tid + s];
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        for (uint j = 0; j < n_valid; ++j) {
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                temp[j][r] = tmpsh[j][r][0];
+            }
+        }
+        store_outputs(expert_id, n_valid, first_row, num_rows);
+    }
+#endif
+}

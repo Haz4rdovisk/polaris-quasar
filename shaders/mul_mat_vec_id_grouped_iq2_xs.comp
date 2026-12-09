@@ -1,0 +1,270 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#if USE_SUBGROUP_ADD || USE_SUBGROUP_ADD_NO_SHMEM
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#include "types.glsl"
+
+#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+
+#define GROUPED_BN 4
+
+layout (binding = 0) readonly buffer A { A_TYPE data_a[]; };
+#ifdef A_TYPE_PACKED16
+layout (binding = 0) readonly buffer A_PACKED16 { A_TYPE_PACKED16 data_a_packed16[]; };
+#endif
+#ifdef A_TYPE_PACKED32
+layout (binding = 0) readonly buffer A_PACKED32 { A_TYPE_PACKED32 data_a_packed32[]; };
+#endif
+
+layout (binding = 1) readonly buffer B { B_TYPE data_b[]; };
+layout (binding = 1) readonly buffer BV4 { B_TYPEV4 data_b_v4[]; };
+
+layout (binding = 2) writeonly buffer D { D_TYPE data_d[]; };
+layout (binding = 3) readonly buffer Fuse0 { D_TYPE data_fuse0[]; };
+layout (binding = 4) readonly buffer Fuse1 { D_TYPE data_fuse1[]; };
+layout (binding = 5) readonly buffer IDS_MAP { uint data_ids_map[]; };
+
+layout (push_constant) uniform parameter
+{
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+
+    uint fusion_flags;
+
+    uint nei0;
+    uint ne11;
+    uint row_ids_offset;
+    uint nbi1;
+} p;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 64;
+layout (constant_id = 1) const uint NUM_ROWS = 4;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
+
+FLOAT_TYPE temp[GROUPED_BN][NUM_ROWS];
+uint b_off[GROUPED_BN];
+uint d_off[GROUPED_BN];
+
+#if !defined(USE_SUBGROUP_ADD_NO_SHMEM)
+shared FLOAT_TYPE tmpsh[GROUPED_BN][NUM_ROWS][BLOCK_SIZE];
+#endif
+
+void store_outputs(const uint expert_id, const uint n_valid, const uint first_row, const uint num_rows) {
+    [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+        if (j >= n_valid) break;
+        [[unroll]] for (uint r = 0; r < num_rows; ++r) {
+            FLOAT_TYPE v = temp[j][r];
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE) != 0) {
+                v *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(first_row + r)]);
+            } else if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                v += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + r]);
+            }
+            data_d[d_off[j] + first_row + r] = D_TYPE(v);
+        }
+    }
+}
+
+void calc_superblock(const uint a_offset, const uint n_valid, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y_idx = i * QUANT_K + 16 * itid;
+    const uint nibble_shift = 4 * (itid & 1);
+    const uint ib32 = itid / 2; // 0..7
+
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const float d = float(data_a[ibi].d);
+        const uint scale = (data_a[ibi].scales[ib32] >> nibble_shift) & 0xF;
+        const float db = d * (0.125f + float(scale) * 0.25f);
+        [[unroll]] for (uint l = 0; l < 2; ++l) {
+            const uint qs = data_a[ibi].qs[2 * itid + l];
+            const uint sign = qs >> 9;
+            const uint sign7 = bitCount(sign);
+            const uvec2 grid_data = iq2xs_grid[qs & 511];
+            const vec4 grid0 = vec4(unpack8(grid_data.x));
+            const vec4 grid1 = vec4(unpack8(grid_data.y));
+
+            const vec4 w0 = vec4(
+                (sign &  1) != 0 ? -grid0.x : grid0.x,
+                (sign &  2) != 0 ? -grid0.y : grid0.y,
+                (sign &  4) != 0 ? -grid0.z : grid0.z,
+                (sign &  8) != 0 ? -grid0.w : grid0.w);
+            const vec4 w4 = vec4(
+                (sign & 16) != 0 ? -grid1.x : grid1.x,
+                (sign & 32) != 0 ? -grid1.y : grid1.y,
+                (sign & 64) != 0 ? -grid1.z : grid1.z,
+                (sign7 & 1) != 0 ? -grid1.w : grid1.w);
+
+            {
+                const uint bi0 = (b_off[0] + y_idx) / 4 + 2 * l;
+                const FLOAT_TYPE sum0 = dot(vec4(data_b_v4[bi0]), w0) + dot(vec4(data_b_v4[bi0 + 1]), w4);
+                temp[0][n] = fma(FLOAT_TYPE(db), sum0, temp[0][n]);
+            }
+            if (n_valid > 1u) {
+                const uint bi1 = (b_off[1] + y_idx) / 4 + 2 * l;
+                const FLOAT_TYPE sum1 = dot(vec4(data_b_v4[bi1]), w0) + dot(vec4(data_b_v4[bi1 + 1]), w4);
+                temp[1][n] = fma(FLOAT_TYPE(db), sum1, temp[1][n]);
+                if (n_valid > 2u) {
+                    const uint bi2 = (b_off[2] + y_idx) / 4 + 2 * l;
+                    const FLOAT_TYPE sum2 = dot(vec4(data_b_v4[bi2]), w0) + dot(vec4(data_b_v4[bi2 + 1]), w4);
+                    temp[2][n] = fma(FLOAT_TYPE(db), sum2, temp[2][n]);
+                    if (n_valid > 3u) {
+                        const uint bi3 = (b_off[3] + y_idx) / 4 + 2 * l;
+                        const FLOAT_TYPE sum3 = dot(vec4(data_b_v4[bi3]), w0) + dot(vec4(data_b_v4[bi3 + 1]), w4);
+                        temp[3][n] = fma(FLOAT_TYPE(db), sum3, temp[3][n]);
+                    }
+                }
+            }
+        }
+        ibi += num_blocks_per_row;
+    }
+}
+
+void main() {
+    const uint tile_idx = gl_WorkGroupID.y;
+    const uint total_tiles = data_ids_map[0];
+    if (tile_idx >= total_tiles) {
+        return;
+    }
+
+    const uint expert_id = data_ids_map[1 + 2 * tile_idx];
+    const uint n_valid   = data_ids_map[1 + 2 * tile_idx + 1];
+    if (n_valid == 0u) {
+        return;
+    }
+
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    const uint num_rows = min(NUM_ROWS, p.stride_d - first_row);
+
+    init_iq_shmem(gl_WorkGroupSize);
+
+    [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+        if (j < n_valid) {
+            const uint packed = data_ids_map[p.row_ids_offset + tile_idx * GROUPED_BN + j];
+            const uint tok  = packed >> 16;
+            const uint slot = packed & 0xFFFFu;
+            b_off[j] = (slot % p.ne11) * p.stride_b + tok * p.batch_stride_b;
+            d_off[j] = slot * p.stride_d + tok * p.batch_stride_d;
+        } else {
+            b_off[j] = 0u;
+            d_off[j] = 0u;
+        }
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            temp[j][r] = FLOAT_TYPE(0);
+        }
+    }
+
+    const uint a_offset = expert_id * (p.batch_stride_a / QUANT_K);
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint blocks_per_wg = gl_WorkGroupSize.x / 16u;
+    const uint itid = tid % 16u;
+    const uint ix   = tid / 16u;
+
+    if (num_rows == NUM_ROWS) {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+            calc_superblock(a_offset, n_valid, itid, i, num_blocks_per_row, first_row, NUM_ROWS);
+        }
+    } else {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+            calc_superblock(a_offset, n_valid, itid, i, num_blocks_per_row, first_row, num_rows);
+        }
+    }
+
+#if defined(USE_SUBGROUP_ADD_NO_SHMEM)
+    [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+        if (j < n_valid) {
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                temp[j][r] = subgroupAdd(temp[j][r]);
+            }
+        }
+    }
+    if (tid == 0u) {
+        store_outputs(expert_id, n_valid, first_row, num_rows);
+    }
+#elif defined(USE_SUBGROUP_ADD)
+    [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+        if (j < n_valid) {
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                temp[j][r] = subgroupAdd(temp[j][r]);
+            }
+        }
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+            if (j < n_valid) {
+                [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                    tmpsh[j][r][gl_SubgroupID] = temp[j][r];
+                }
+            }
+        }
+    }
+    barrier();
+    if (tid == 0u) {
+        [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+            if (j < n_valid) {
+                [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                    FLOAT_TYPE acc = FLOAT_TYPE(0);
+                    [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                        acc += tmpsh[j][r][s];
+                    }
+                    temp[j][r] = acc;
+                }
+            }
+        }
+        store_outputs(expert_id, n_valid, first_row, num_rows);
+    }
+#else
+    [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+        if (j < n_valid) {
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                tmpsh[j][r][tid] = temp[j][r];
+            }
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+                if (j < n_valid) {
+                    [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                        tmpsh[j][r][tid] += tmpsh[j][r][tid + s];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        [[unroll]] for (uint j = 0; j < GROUPED_BN; ++j) {
+            if (j < n_valid) {
+                [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                    temp[j][r] = tmpsh[j][r][0];
+                }
+            }
+        }
+        store_outputs(expert_id, n_valid, first_row, num_rows);
+    }
+#endif
+}

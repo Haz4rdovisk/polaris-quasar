@@ -1,0 +1,11 @@
+*.gguf
+*.bin
+*.log
+*.jsonl
+*.tar.gz
+llama.cpp/
+build/
+checkpoint-*/
+__pycache__/
+*.pyc
+.DS_Store

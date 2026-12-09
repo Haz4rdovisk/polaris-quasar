@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Qwen4-35B-A3B Polaris Turbo v3 Launcher (32K)
+# OpenAI-compatible API via llama-server (RX 590 8GB + i7-7700 + 16GB DDR4)
+# Override any option via env vars:
+#   HOST, PORT, MTP_DRAFT (default 5), MTP_PMIN (default 0.5),
+#   GPU_MTP (default 1), KV_QUALITY=0|1, UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
+
+LAB="$HOME/qwen4-ember-lab"
+BIN_DIR="${BIN_DIR:-$LAB/llama.cpp/build/bin}"
+MODEL="${MODEL:-$HOME/models/Qwen4-ISTA-OPT/Qwen4-35B-A3B-ISTA-OPT-00001-of-00002.gguf}"
+PLE="${PLE:-/mnt/windows-d/qwen4-ember-models/ISTA-IQ3_XXS/ngram/Qwen4-35B-A3B-ngram-Q4_0.gguf}"
+
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-8080}"
+CTX="${CTX:-32768}"
+UB="${UB:-1024}"
+THREADS="${THREADS:-4}"
+MTP_DRAFT="${MTP_DRAFT:-5}"
+MTP_PMIN="${MTP_PMIN:-0.5}"
+GPU_MTP="${GPU_MTP:-1}"
+KV_QUALITY="${KV_QUALITY:-0}"
+
+if [[ "$KV_QUALITY" == "1" ]]; then
+    CTK="q8_0"
+    CTV="q4_0"
+    CACHE_MIB="${CACHE_MIB:-4416}"
+else
+    CTK="q4_0"
+    CTV="q4_0"
+    CACHE_MIB="${CACHE_MIB:-4544}"
+fi
+GTT_MIB="${GTT_MIB:-6656}"
+
+for f in "$BIN_DIR/llama-server" "$MODEL" "$PLE"; do
+    if [[ ! -r "$f" ]]; then
+        echo "ERROR: required file missing or unreadable: $f" >&2
+        exit 1
+    fi
+done
+
+if command -v sudo >/dev/null 2>&1 && [[ -x /usr/local/sbin/tiel-agentic-perf ]]; then
+    sudo -n /usr/local/sbin/tiel-agentic-perf on 2>/dev/null || echo "WARN: could not enable tiel-agentic-perf (continuing)" >&2
+fi
+
+export LD_LIBRARY_PATH="$BIN_DIR:${LD_LIBRARY_PATH:-}"
+export EMBER_QSA_SHORT_SKIP=1
+export TIEL_VK_GCN_MMID_NARROW=1
+export GGML_VK_ALLOW_GRAPHICS_QUEUE=1
+export GGML_VK_FA_GCN_OCCUPANCY_KB=18
+export EMBER_VK_ASYNC_STAGING=1
+export EMBER_VK_ASYNC_STAGING_MIB=160
+export EMBER_VK_HALFWAVE_K2=1
+export EMBER_MOE_PREFETCH=1
+export EMBER_MOE_SKIP_MTP=1
+export EMBER_MOE_WARM_CACHE=1
+export EMBER_MOE_WEIGHTED_SLOTS=1
+export EMBER_VK_GTT_EXPERTS_MIB="$GTT_MIB"
+export GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1
+
+PRE_OT_ARGS=()
+if [[ "$GPU_MTP" == "1" ]]; then
+    PRE_OT_ARGS+=(-ot 'blk\.40\.ffn_.*_exps\.weight=Vulkan0')
+fi
+
+echo "Starting Qwen4-35B-A3B Turbo v3 (32K) on http://$HOST:$PORT"
+echo "  ctx=$CTX | kv=$CTK/$CTV | moe_cache=${CACHE_MIB}MiB | gtt_zerocopy=${GTT_MIB}MiB | gpu_mtp=$GPU_MTP | ub=$UB | mtp=$MTP_DRAFT (p_min=$MTP_PMIN)"
+
+exec "$BIN_DIR/llama-server" \
+    -m "$MODEL" \
+    --ple "$PLE" \
+    --host "$HOST" --port "$PORT" \
+    -c "$CTX" \
+    -ngl 99 \
+    "${PRE_OT_ARGS[@]}" \
+    -cmoe --moe-cache-mib "$CACHE_MIB" \
+    -fa on \
+    -ctk "$CTK" -ctv "$CTV" \
+    -t "$THREADS" -tb "$THREADS" \
+    -ub "$UB" -b "$UB" \
+    -np 1 \
+    -lm auto \
+    -lzm on \
+    -ot 'token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU' \
+    --poll 100 \
+    --spec-type draft-mtp \
+    --spec-draft-n-max "$MTP_DRAFT" \
+    --spec-draft-p-min "$MTP_PMIN" \
+    --spec-draft-type-k "$CTK" --spec-draft-type-v "$CTV" \
+    --jinja \
+    ${EXTRA_ARGS:-} \
+    "$@"
