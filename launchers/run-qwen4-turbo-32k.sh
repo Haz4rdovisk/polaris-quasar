@@ -25,7 +25,7 @@ KV_QUALITY="${KV_QUALITY:-0}"
 if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-4544}"
+    CACHE_MIB="${CACHE_MIB:-4416}"
 else
     CTK="q4_0"
     CTV="q4_0"
