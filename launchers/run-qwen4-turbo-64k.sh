@@ -59,9 +59,9 @@ export EMBER_MOE_WEIGHTED_SLOTS=1
 export EMBER_VK_GTT_EXPERTS_MIB="$GTT_MIB"
 export GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1
 
-PRE_OT_ARGS=()
+OT_SPEC='token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 if [[ "$GPU_MTP" == "1" ]]; then
-    PRE_OT_ARGS+=(-ot 'blk\.40\.ffn_.*_exps\.weight=Vulkan0')
+    OT_SPEC='blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 fi
 
 echo "Starting Qwen4-35B-A3B Turbo v3 (64K) on http://$HOST:$PORT"
@@ -73,7 +73,7 @@ exec "$BIN_DIR/llama-server" \
     --host "$HOST" --port "$PORT" \
     -c "$CTX" \
     -ngl 99 \
-    "${PRE_OT_ARGS[@]}" \
+    -ot "$OT_SPEC" \
     -cmoe --moe-cache-mib "$CACHE_MIB" \
     -fa on \
     -ctk "$CTK" -ctv "$CTV" \
@@ -82,7 +82,6 @@ exec "$BIN_DIR/llama-server" \
     -np 1 \
     -lm auto \
     -lzm on \
-    -ot 'token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU' \
     --poll 100 \
     --cache-ram 512 \
     --spec-type draft-mtp \
