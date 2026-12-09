@@ -43,6 +43,9 @@ layout (push_constant) uniform parameter
 #ifdef MUL_MAT_ID
 uint expert_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
+#ifdef HYBRID_COLD_BANK
+bool expert_cold; // an id <= -2 selects cold slot -(id + 2) in binding 6 (GTT)
+#endif
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
@@ -66,7 +69,12 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #else
     const int expert = data_ids[expert_i0 + p.expert_i1 * p.nbi1];
     expert_skip = expert == -1;
+#ifdef HYBRID_COLD_BANK
+    expert_cold = expert <= -2;
+    expert_id   = expert_skip ? 0u : (expert_cold ? uint(-(expert + 2)) : uint(expert));
+#else
     expert_id   = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
+#endif
 #endif
 
     a_offset =

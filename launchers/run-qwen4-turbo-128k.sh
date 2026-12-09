@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Qwen4-35B-A3B Polaris Turbo v3 Launcher (128K)
+# Qwen4-35B-A3B Polaris Quasar v4 Launcher (128K)
 # OpenAI-compatible API via llama-server (RX 590 8GB + i7-7700 + 16GB DDR4)
 # Override any option via env vars:
 #   HOST, PORT, MTP_DRAFT (default 5), MTP_PMIN (default 0.5),
-#   GPU_MTP (default 1), KV_QUALITY=0|1, UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
+#   GPU_MTP (default 1), KV_QUALITY=0|1, HYBRID_GTT=1|0, FUSE_SWIGLU=1|0,
+#   UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
 
 LAB="$HOME/qwen4-ember-lab"
 BIN_DIR="${BIN_DIR:-$LAB/llama.cpp/build/bin}"
@@ -21,17 +22,20 @@ MTP_DRAFT="${MTP_DRAFT:-5}"
 MTP_PMIN="${MTP_PMIN:-0.5}"
 GPU_MTP="${GPU_MTP:-1}"
 KV_QUALITY="${KV_QUALITY:-0}"
+HYBRID_GTT="${HYBRID_GTT:-1}"
+FUSE_SWIGLU="${FUSE_SWIGLU:-1}"
 
 if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
     CTV="q4_0"
     CACHE_MIB="${CACHE_MIB:-2816}"
+    GTT_MIB="${GTT_MIB:-7000}"
 else
     CTK="q4_0"
     CTV="q4_0"
     CACHE_MIB="${CACHE_MIB:-3200}"
+    GTT_MIB="${GTT_MIB:-7000}"
 fi
-GTT_MIB="${GTT_MIB:-6656}"
 
 for f in "$BIN_DIR/llama-server" "$MODEL" "$PLE"; do
     if [[ ! -r "$f" ]]; then
@@ -50,7 +54,7 @@ export TIEL_VK_GCN_MMID_NARROW=1
 export GGML_VK_ALLOW_GRAPHICS_QUEUE=1
 export GGML_VK_FA_GCN_OCCUPANCY_KB=18
 export EMBER_VK_ASYNC_STAGING=1
-export EMBER_VK_ASYNC_STAGING_MIB=160
+export EMBER_VK_ASYNC_STAGING_MIB="${EMBER_VK_ASYNC_STAGING_MIB:-64}"
 export EMBER_VK_HALFWAVE_K2=1
 export EMBER_MOE_PREFETCH=1
 export EMBER_MOE_SKIP_MTP=1
@@ -58,14 +62,16 @@ export EMBER_MOE_WARM_CACHE=1
 export EMBER_MOE_WEIGHTED_SLOTS=1
 export EMBER_VK_GTT_EXPERTS_MIB="$GTT_MIB"
 export GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1
+export EMBER_MOE_HYBRID_GTT="$HYBRID_GTT"
+export EMBER_VK_FUSE_MMID_SWIGLU="$FUSE_SWIGLU"
 
 OT_SPEC='token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 if [[ "$GPU_MTP" == "1" ]]; then
     OT_SPEC='blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 fi
 
-echo "Starting Qwen4-35B-A3B Turbo v3 (128K) on http://$HOST:$PORT"
-echo "  ctx=$CTX | kv=$CTK/$CTV | moe_cache=${CACHE_MIB}MiB | gtt_zerocopy=${GTT_MIB}MiB | gpu_mtp=$GPU_MTP | ub=$UB | mtp=$MTP_DRAFT (p_min=$MTP_PMIN)"
+echo "Starting Qwen4-35B-A3B Polaris Quasar v4 (128K) on http://$HOST:$PORT"
+echo "  ctx=$CTX | kv=$CTK/$CTV | moe_cache=${CACHE_MIB}MiB | gtt_hybrid=${GTT_MIB}MiB (hybrid=$HYBRID_GTT, swiglu=$FUSE_SWIGLU) | gpu_mtp=$GPU_MTP | ub=$UB | mtp=$MTP_DRAFT (p_min=$MTP_PMIN)"
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \

@@ -95,6 +95,93 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
     }
 }
 
+#ifdef HYBRID_COLD_BANK
+void calc_superblock_cold(const uint a_offset, const uint b_offset, const uint ib32, const uint i,
+                               const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    // Compute starting index in matrix B for this superblock
+    const uint y_idx = i * QUANT_K + 32 * ib32;
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+
+    // Precompute indices for quantization lookup tables
+    const uint qh_base = 2 * ib32;
+    const uint qs_base = 4 * ib32;
+    const uint sc_index = ib32 / 2;
+    const uint sc_shift = 6 * (ib32 & 1);
+
+    // Loop over rows in the superblock
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        // Load per-block scales and shift for quantization
+        const uint16_t[4] scales = data_a_cold[ibi].scales;
+        const u16vec4 s = u16vec4(scales[0], scales[1], scales[2], scales[3]) >> 12;
+        const float d = float(unpackHalf2x16(s.x | (s.y << 4) | (s.z << 8) | (s.w << 12)).x);
+        const uint sc = data_a_cold[ibi].scales[sc_index] >> sc_shift;
+
+        // Temporary caches for decoding
+        FLOAT_TYPE dl_cache[4];
+        uint16_t gvf_cache[4];
+        float delta_cache[4];
+
+        // Precompute the multiplier and lookup values for 4 sub-blocks
+        [[unroll]] for (uint l = 0; l < 4; ++l) {
+            dl_cache[l] = FLOAT_TYPE(d * (2 * bitfieldExtract(sc, 3 * int(l / 2), 3) + 1));
+            const uint qh = data_a_cold[ibi].qh[qh_base + l / 2] >> (4 * (l & 1));
+            const uint qs = data_a_cold[ibi].qs[qs_base + l];
+            gvf_cache[l] = iq1s_grid[qs | ((qh & 7) << 8)];
+            delta_cache[l] = ((qh & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
+        }
+
+        // Loop over columns of the output
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            // Compute base index for matrix B
+            const uint base_b_idx = (j * p.batch_stride_b + b_offset + y_idx) / 4;
+            vec4 b_vals[8];
+
+            // Load 8 vec4 values from matrix B
+            [[unroll]] for (int idx = 0; idx < 8; ++idx) {
+                b_vals[idx] = vec4(data_b_v4[base_b_idx + idx]);
+            }
+
+            FLOAT_TYPE col_sum = FLOAT_TYPE(0.0);
+
+            // Loop over sub-blocks
+            [[unroll]] for (uint l = 0; l < 4; ++l) {
+                const uint16_t grid = gvf_cache[l];
+                const float dl = dl_cache[l];
+
+                // Decode 8 2-bit fbits from gvf_cache
+                float f0 = float(bitfieldExtract(grid, 0, 2));
+                float f1 = float(bitfieldExtract(grid, 2, 2));
+                float f2 = float(bitfieldExtract(grid, 4, 2));
+                float f3 = float(bitfieldExtract(grid, 6, 2));
+                float f4 = float(bitfieldExtract(grid, 8, 2));
+                float f5 = float(bitfieldExtract(grid, 10, 2));
+                float f6 = float(bitfieldExtract(grid, 12, 2));
+                float f7 = float(bitfieldExtract(grid, 14, 2));
+
+                // Pack into vec4 for vectorized FMA
+                const vec4 fbits_v0 = vec4(f0, f1, f2, f3);
+                const vec4 fbits_v1 = vec4(f4, f5, f6, f7);
+                const vec4 delta_v = vec4(delta_cache[l]);
+
+                // Vectorized fused multiply-add
+                vec4 sum_v = fma(b_vals[2*l + 0], fbits_v0 + delta_v, vec4(0.0));
+                sum_v      = fma(b_vals[2*l + 1], fbits_v1 + delta_v, sum_v);
+
+                // Horizontal add to get scalar sum
+                FLOAT_TYPE sum = sum_v.x + sum_v.y + sum_v.z + sum_v.w;
+
+                // Accumulate to column sum
+                col_sum = fma(dl, sum, col_sum);
+            }
+            // Write result to temporary buffer
+            temp[j][n] += col_sum;
+        }
+        ibi += num_blocks_per_row;
+    }
+}
+
+#endif
+
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
@@ -113,6 +200,28 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
+#ifdef HYBRID_COLD_BANK
+    if (expert_cold) {
+#if defined(USE_SUBGROUP_ADD_NO_SHMEM) && defined(USE_SUBGROUP_CLUSTERED)
+    if (num_blocks_per_row == 2u && gl_WorkGroupSize.x == 64u && num_rows == NUM_ROWS && (NUM_ROWS & 3u) == 0u) {
+        const uint q_rows = NUM_ROWS >> 2;
+        const uint qid = tid >> 4;
+        const uint ltid = tid & 15u;
+        const uint q_itid = ltid & 7u;
+        const uint q_i = ltid >> 3;
+        const uint q_first = first_row + qid * q_rows;
+        calc_superblock_cold(a_offset, b_offset, q_itid, q_i, 2u, q_first, q_rows);
+        reduce_result_cluster16(temp, d_offset, q_first, q_rows, ltid);
+        return;
+    }
+#endif
+    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+        calc_superblock_cold(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+
+        reduce_result(temp, d_offset, first_row, num_rows, tid);
+        return;
+    }
+#endif
 #if defined(USE_SUBGROUP_ADD_NO_SHMEM) && defined(USE_SUBGROUP_CLUSTERED)
     if (num_blocks_per_row == 2u && gl_WorkGroupSize.x == 64u && num_rows == NUM_ROWS && (NUM_ROWS & 3u) == 0u) {
         const uint q_rows = NUM_ROWS >> 2;

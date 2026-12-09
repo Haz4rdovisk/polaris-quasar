@@ -1,67 +1,94 @@
-# Qwen4-35B-A3B Polaris Turbo v3 â€” RelatÃ³rio Final
+# Qwen4-35B-A3B Polaris Quasar v4 — Relatório Final de Engenharia
 
-**Hardware:** AMD Radeon RX 590 8 GB (RADV POLARIS10, VRAM 7.75 GiB, GTT 7.78 GiB, MCLK 2000 MHz) + Intel i7-7700 (4c/8t, 4.2 GHz) + 16 GB DDR4 + CachyOS Linux.
-**PreservaÃ§Ã£o:** InstalaÃ§Ã£o de produÃ§Ã£o do Tiel (`~/bin/tiel-agentic`, `~/llama.cpp`, `~/models/Tiel`) e arquivos originais ISTA/PLE BF16 em `/mnt/windows-d/qwen4-ember-models/ISTA-IQ3_XXS/` mantidos 100% intactos.
+**Hardware:** AMD Radeon RX 590 8 GB (RADV POLARIS10 / gfx803, VRAM 7.75 GiB, GTT 7.78 GiB, MCLK 2000 MHz) + Intel i7-7700 (4c/8t, 4.2 GHz) + 16 GB DDR4 + CachyOS Linux.
+**Preservação:** Instalação de produção do Tiel (`~/bin/tiel-agentic`, `~/llama.cpp`, `~/models/Tiel`) e arquivos originais ISTA/PLE BF16 em `/mnt/windows-d/qwen4-ember-models/ISTA-IQ3_XXS/` mantidos 100% intactos.
 
-## 1. Principais OtimizaÃ§Ãµes Implementadas
+---
 
-### Kernels Vulkan Polaris / GCN (`0,00%` perda de qualidade)
-1. **Quarter-Wave (`4Ã—16` lanes) & Half-Wave (`2Ã—32` lanes) com `subgroupClusteredAdd` para `k=512` e `k=256`:**
-   - Em `mul_mat_vec_iq3_s/iq1_m/iq2_s/iq2_xxs/iq2_xs/iq3_xxs.comp` (`ffn_down`, `k=512`) e `mul_mat_vec_q4_k.comp` (`hc_*_up`, `k=256`), 75% das 64 lanes da Wave64 ficavam ociosas (`16/64` ativas). Com reduÃ§Ã£o clusterizada em hardware (`16`/`32` lanes), **64/64 lanes ficam ativas**:
-     - `MUL_MAT_ID iq3_s m=2048 k=512` (`ffn_down`): **`144,8 ms -> 58,9 ms` (2,46Ã— mais rÃ¡pido)**
-     - `MUL_MAT_VEC q4_K m=8192 k=256` (`hc_*_up`): **`139,1 ms -> 73,3 ms` (1,90Ã— mais rÃ¡pido)**
-2. **Activation & LUT Hoisting (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`):**
-   - Hoisting de ativaÃ§Ãµes `B` para `NUM_COLS <= 4` e eliminaÃ§Ã£o de lookups redundantes de `kvalues_iq4nl` em `mul_mat_vec_iq4_xs.comp` (**1,35â€“1,37Ã— mais rÃ¡pido**).
-   - **Teto puro de compute GPU subiu de `55,8 t/s` (`17,92 ms/tok`) para `64,1 t/s` (`15,60 ms/tok`) sem nenhuma perda de precisÃ£o.**
-3. **MTP Draft `blk.40` 100% residente na GPU (`Vulkan0`) + `MTP5` com early-stop dinÃ¢mico (`--spec-draft-p-min 0.5`):**
-   - `-ot 'blk\.40\.ffn_.*_exps\.weight=Vulkan0'` posicionado **antes** de `-cmoe` elimina o gargalo de CPU do draft MTP (`-23%` no tempo do draft, `-130` submits/128t).
-   - Com `--spec-draft-p-min 0.5`, `MTP5` atinge **`100,0%` de aceitaÃ§Ã£o (`mean_len = 6,00`)** em cÃ³digo/texto estruturado e freia automaticamente em textos de alta entropia (`78,8%` aceitaÃ§Ã£o em `6,2K`).
+## 1. Avanços da v4 (sobre a base Turbo v3)
 
-### MemÃ³ria, DMA e Cache MoE (`llama-moe-cache.cpp` + `ggml-vulkan.cpp`)
-4. **Native `Vulkan_Host` GTT Zero-Copy Slabs (`EMBER_VK_GTT_EXPERTS_MIB`, slabs de 512 MiB):**
-   - Substitui `userptr` (`~17 ms/submit` de `hmm_range_fault`) por buffers nativos `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` (`VM_ALWAYS_VALID`): **`0,165 ms/submit`** (100Ã— menor) e **`10,45 GB/s` de DMA zero-copy** (2Ã— o staging `memcpy + DMA`).
-5. **Ring de Staging AssÃ­ncrono (`160 MiB`) + Overlap SDMA (`GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1`):**
-   - Elimina >23.000 stalls sÃ­ncronos e sobrepÃµe DMA de misses com compute na Polaris.
-6. **RecuperaÃ§Ã£o de `+162 MiB` de VRAM morta (`EMBER_MOE_SKIP_MTP=1`) + Warmup + Slots Ponderados (`EMBER_MOE_WARM_CACHE=1`, `EMBER_MOE_WEIGHTED_SLOTS=1`):**
-   - Remove alocaÃ§Ã£o ociosa de `blk.40` no cache do contexto alvo e eleva hit rate de decode de `83,63%` para **`85,92%â€“86,86%`** (`-14%` misses).
+### Frente V4-1: Zero-Sync Disjoint VRAM + GTT Hybrid MoE (`EMBER_MOE_HYBRID_GTT=1`)
+1. **Leitura direta de GTT pelo shader na RX 590 (`10,25–10,40 GB/s`):**
+   - Microbenchmark dedicado (`bench-gtt-shader.cpp`) comprovou que shaders Vulkan em Polaris10 leem diretamente de buffers `Vulkan_Host` GTT (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`, `VM_ALWAYS_VALID`) a **`10,25–10,40 GB/s`** (100% da banda efetiva PCIe 3.0 x16, igual ao SDMA), sem staging copy e sem sincronização CPU↔GPU.
+2. **Particionamento Disjunto (`0 MiB` duplicado) + Eliminação de Sync por Camada (`42 -> 2` splits/step):**
+   - Na v3, cada uma das 40 camadas MoE interrompia o grafo Vulkan para executar `sched_copy_experts` na CPU (`42 splits/step`).
+   - Na v4, cada camada híbrida divide seus 256 experts **disjuntamente** entre **VRAM (`n_hot`)** e **GTT (`n_cold`)**, mapeados em GPU via `slot_map_dev` (`>= 0` = slot em VRAM; `<= -2` = índice frio em GTT `-(slot+2)`). Os shaders `mul_mat_vec_{iq3_s,iq2_s,iq3_xxs,iq2_xxs,iq2_xs,iq1_m}.comp` fazem branch wave-uniforme para `binding 6` (`HYBRID_COLD_BANK`) com **overhead zero nos hits de VRAM**.
+3. **Promoção CRF Assíncrona com Filtro de Admissão 2-Hit:**
+   - Os IDs selecionados são registrados em um buffer mínimo na GPU (`sel_log_dev`) e lidos apenas 1× ao fim do step aproveitando o `synchronize()` dos logits.
+   - Política calibrada: `EMBER_MOE_HYBRID_MIN_CRF_ABS=1.5`, `RATIO=1.05`, `MAX_SWAPS_PER_LAYER=4`, `HALF_LIFE=64`, `PREFILL_WARM=0` — evitando thrashing de misses únicos e executando swaps VRAM↔GTT em lote na `compute_ctx` (`~0,2 ms/step`).
+4. **Eviction Real de Page Cache no Startup (`MADV_PAGEOUT` + `MADV_DONTNEED`):**
+   - Diagnóstico em kernel Linux revelou que `posix_madvise(..., POSIX_MADV_DONTNEED)` é *no-op* na glibc, deixando até `11,8 GiB` de `file-rss` presos na RAM durante a cópia inicial para os `7,0–7,36 GiB` de slabs GTT.
+   - A substituição por `madvise(MADV_PAGEOUT)` + `madvise(MADV_DONTNEED)` após cada tensor copiado (junto com o skip de `pins.pin()` e `EMBER_MOE_PREFETCH` nas camadas híbridas) eliminou completamente OOMs em inicializações consecutivas e zerou a pressão sobre swap/PLE.
 
-### Modelo CirÃºrgico (`OPT_V1` em Btrfs) + PLE Q4_0
-7. **PLE `BF16 (38,15 GiB) -> Q4_0 (10,73 GiB)`:** 3,55Ã— menor, **`Î” PPL = +0,12%`** (`4,6087 -> 4,6144`).
-8. **`OPT_V1` (`13,69 GiB` Btrfs):** Todos os 123 tensores MoE e roteadores F32 preservados bit a bit; apenas `output.weight`, `hc_*`, `shexp` e `token_embd` requantizados (**`+346 MiB` VRAM, `+455 MiB` RAM**). `OPT_V3A` (`attn/ssm -> Q4_K`) foi testado e rejeitado pelo gate de PPL (`4,7917` vs `4,6932`).
+### Frente V4-2: Fusão `MUL_MAT_ID(gate) + MUL_MAT_ID(up) + SwiGLU` (`EMBER_VK_FUSE_MMID_SWIGLU=1`)
+5. **Kernel fundido `mul_mat_vec_id_iq3_s_swiglu.comp` (bit-exato):**
+   - Funde `ffn_gate_exps`, `ffn_up_exps` e `GLU(SWIGLU_SPLIT)` em um único dispatch para todas as 30 camadas `IQ3_S` (suportando bancos VRAM e Hybrid GTT via bindings 0..6).
+   - Remove 2 barreiras de dispatch, 2 buffers intermediários e metade dos loads de ativação `B`, preservando a ordem exata de acumulação `fma(dscale, sum, temp)` do kernel `mul_mat_vec_iq3_s.comp` (**100% bit-exato**).
 
-## 2. Qualidade Validada (`llama-perplexity`, 8 chunks `-c 512`, `k=8`)
+### Experimentos Testados e Rejeitados Empiricamente na v4
+- **`OPT_V4_LOSSLESS` (`blk.40 Q4_K->Q3_K` + `20× IQ4_XS->Q4_K`):** Rejeitado — piorou PPL (`4.7119` vs `4.6932`, `+0.40%`), `q4_K` não superou `iq4_xs` otimizado da v3 (`82.9 ms` vs `82.3 ms`), e `blk.40 Q3_K` derrubou aceitação MTP5 no prompt longo de alta entropia (`78.8% -> 68.1%`, `-3.4 t/s` em `6,2K`). **`OPT_V1` mantida como modelo oficial.**
+- **Micro-tweaks de shader (`Q4K_LARGE_WG`, `BATCH_Z` IQ MMVID, corte de hoist `NUM_COLS<=2`):** Todos medidos via `GGML_VK_PERF_LOGGER=1` e revertidos por regressão ou neutralidade (`Q4K_LARGE_WG`: `92.1 -> 112.2 ms`; `BATCH_Z`: `119.5 -> 126.6 ms`).
+- **`PREFILL_WARM=1` a cada prompt / `UB=2048` com `cache=4544`:** Rejeitados (`PREFILL_WARM` derrubava hit rate de decode de `85.9% -> 61.1%`; `UB=2048` causava `ErrorDeviceLost` por spillover do scratch).
 
-| ConfiguraÃ§Ã£o | PPL | Î” vs Baseline |
-|---|---:|---:|
-| Original + PLE BF16 + KV Q8/Q8 (baseline) | `4.6087` | `0.00%` |
-| Original + PLE Q4_0 + KV Q8/Q8 | `4.6144` | `+0.12%` |
-| **OPT_V1 (Btrfs) + PLE Q4_0 + KV Q8/Q4** (`KV_QUALITY=1`) | **`4.6932`** | **`+1.83%`** |
-| **OPT_V1 (Btrfs) + PLE Q4_0 + KV Q4/Q4** (padrÃ£o) | **`4.7630`** | **`+3.35%`** |
+---
 
-## 3. Resultados Finais Turbo v3 (32K a 256K â€” hashes bit-exatos)
+## 2. Base Preservada da Turbo v3 (também ativa na v4)
+- **Quarter-Wave (`4×16`) & Half-Wave (`2×32`) `subgroupClusteredAdd`** para `k=512` (`ffn_down` IQ, **2,46×** mais rápido) e `k=256` (`hc_*_up` Q4_K, **1,90×** mais rápido).
+- **Activation & LUT Hoisting** (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` até `NUM_COLS <= 4`) + **FP32 QSA Lightning Indexer** (`lightning_indexer_fp32.comp`).
+- **MTP Draft `blk.40` residente na GPU (`Vulkan0`)** posicionado antes de `-cmoe` + **`EMBER_MOE_SKIP_MTP=1`** (`+162 MiB` VRAM recuperados) + **Early-Stop Dinâmico (`--spec-draft-p-min 0.5`)**.
+- **PLE `BF16 (38,15 GiB) -> Q4_0 (10,73 GiB)`** (`Δ PPL = +0,12%`) e modelo cirúrgico **`OPT_V1` (`13,69 GiB` em Btrfs)** preservando todos os 123 tensores MoE e roteadores F32 bit a bit.
 
-| Perfil | Contexto | KV | MTP (`p_min`) | Cache / GTT (MiB) | `1836t` PP | `1836t` TG | `6238t` PP | `6238t` TG | VRAM Pico |
-|---|---:|---|---|---:|---:|---:|---:|---:|---:|
-| Baseline inicial (antes do projeto) | 8K | Q8/Q8 | 2 (0) | 4352 / 0 | 170.88 | 24.71 | â€” | â€” | ~7.4 GiB |
-| Baseline 32K (engine original, MCLK 2000) | 32K | Q8/Q8 | 2 (0) | 4096 / 0 | 207.87 | 20.74 | 150.14 | 18.11 | ~7.3 GiB |
-| **Turbo v3 â€” 32K (Pico, `blk.40` GPU)** | **32K** | **Q4/Q4** | **5 (0.5)** | **4544 / 6656** | **244.01** | **48.58** | **214.98** | **29.06** | **7.38 GiB** |
-| **Turbo v3 â€” 32K (`MTP7`, `blk.40` GPU)** | **32K** | **Q4/Q4** | **7 (0.5)** | **4544 / 6656** | **265.17** | **48.21** | **202.53** | **25.47** | **7.39 GiB** |
-| **Turbo v3 â€” 32K (`MTP2` Steady, `blk.40` GPU)** | **32K** | **Q4/Q4** | **2 (0)** | **4544 / 6656** | **242.46** | **41.32** | **215.11** | **31.92** | **7.38 GiB** |
-| **Turbo v3 â€” 64K (DiÃ¡rio, `blk.40` GPU)** | **64K** | **Q4/Q4** | **5 (0.5)** | **4160 / 7000** | **263.31** | **47.31** | **212.56** | **27.91** | **7.39 GiB** |
-| **Turbo v3 â€” 64K (Prompt Real 27.053t)** | **64K** | **Q4/Q4** | **5 (0.5)** | **4160 / 7000** | **179.37** *(27K)* | **22.99** *(27K)* | â€” | â€” | **7.47 GiB** |
-| **Turbo v3 â€” 128K (AgÃªntico, `blk.40` GPU)** | **128K** | **Q4/Q4** | **5 (0.5)** | **3200 / 6656** | **214.85** | **34.95** | **187.97** | **24.77** | **7.40 GiB** |
-| **Turbo v3 â€” 192K (Safe)** | **192K** | **Q4/Q4** | **5 (0.5)** | **2816 / 6144** | **211.69** | **32.28** | **180.22** | **22.21** | **6.76 GiB** |
-| **Turbo v3 â€” 256K (MÃ¡ximo Contexto)** | **256K** | **Q4/Q4** | **5 (0.5)** | **2176 / 5120** | **186.00** | **24.18** | **170.49** | **19.11** | **7.34 GiB** |
+---
 
-## 4. Launchers Prontos (`~/qwen4-ember-lab/`)
-- `~/qwen4-ember-lab/run-qwen4-turbo-32k.sh` (`48,58 TG / 244â€“265 PP`; use `MTP_DRAFT=2 MTP_PMIN=0` para `31,92 TG` em `6,2K`, ou `KV_QUALITY=1` para `KV Q8/Q4`)
-- `~/qwen4-ember-lab/run-qwen4-turbo-64k.sh` *(recomendado para uso diÃ¡rio: **`47,31 TG / 263,31 PP`** em 64K!)*
-- `~/qwen4-ember-lab/run-qwen4-turbo-128k.sh` *(agÃªntico longo: **`34,95 TG / 214,85 PP`** em 128K)*
-- `~/qwen4-ember-lab/run-qwen4-turbo-192k.sh` (**`32,28 TG / 211,69 PP`**)
-- `~/qwen4-ember-lab/run-qwen4-turbo-256k.sh` (**`24,18 TG / 186,00 PP`**)
+## 3. Qualidade Validada (`llama-perplexity`, 8 chunks `-c 512`, `k=8`)
 
-## 5. Checkpoints & Patches
-- `~/qwen4-ember-lab/checkpoint-turbo-v1/` (v1 imutÃ¡vel)
-- `~/qwen4-ember-lab/checkpoint-turbo-v2/` (v2 imutÃ¡vel)
-- `~/qwen4-ember-lab/checkpoint-turbo-v3/` (v3 final imutÃ¡vel com `SHA256SUMS`)
-- `~/qwen4-ember-lab/qwen4-polaris-turbo.patch` (patch consolidado v3)
+| Configuração | PPL | Δ vs Original | Δ vs v3 |
+|---|---:|---:|---:|
+| Original ISTA + PLE BF16 + KV Q8/Q8 (baseline) | `4.6087` | `0.00%` | — |
+| Original ISTA + PLE Q4_0 + KV Q8/Q8 | `4.6144` | `+0.12%` | — |
+| **Quasar v4 (`OPT_V1`) + PLE Q4_0 + KV Q8/Q4** (`KV_QUALITY=1`) | **`4.6932`** | **`+1.83%`** | **`0.00%`** |
+| **Quasar v4 (`OPT_V1`) + PLE Q4_0 + KV Q4/Q4** (padrão) | **`4.7630`** | **`+3.35%`** | **`0.00%`** |
+
+**Hashes determinísticos validados (`temperature=0, seed=42`, 100% bit-exatos com a v3):**
+- `mix-warm (32t)`: `01bd38d36ba8fbd2`
+- `mix-meas (128t)`: `0f71ce7a738e936c`
+- `long4k-meas (128t, MTP5)`: `d09b841865705c22` | `(MTP2)`: `85f3aeba3d573e7d`
+- `full27k-meas (128t, 64K)`: `a30d859cb04c61ce`
+
+---
+
+## 4. Resultados Finais Polaris Quasar v4 vs v3 & Baseline (32K a 256K)
+
+| Perfil | Contexto | Zero-Sync | KV | MTP (`p_min`) | Cache / GTT (MiB) | `1836t` PP | `1836t` TG | `6238t` PP | `6238t` TG | VRAM Pico |
+|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|
+| Baseline inicial (antes do projeto) | 8K | 0/40 | Q8/Q8 | 2 (0) | 4352 / 0 | 170.88 | 24.71 | — | — | ~7.4 GiB |
+| Baseline 32K (engine original, MCLK 2000) | 32K | 0/40 | Q8/Q8 | 2 (0) | 4096 / 0 | 207.87 | 20.74 | 150.14 | 18.11 | ~7.3 GiB |
+| Turbo v3 — 32K (Pico, `blk.40` GPU) | 32K | 0/40 | Q4/Q4 | 5 (0.5) | 4544 / 6656 | 244.01 | 48.58 | 214.98 | 29.06 | 7.38 GiB |
+| Turbo v3 — 32K (`MTP2` Steady) | 32K | 0/40 | Q4/Q4 | 2 (0) | 4544 / 6656 | 242.46 | 41.32 | 215.11 | 31.92 | 7.38 GiB |
+| Turbo v3 — 64K (Diário) | 64K | 0/40 | Q4/Q4 | 5 (0.5) | 4160 / 7000 | 263.31 | 47.31 | 212.56 | 27.91 | 7.39 GiB |
+| Turbo v3 — 128K (Agêntico) | 128K | 0/40 | Q4/Q4 | 5 (0.5) | 3200 / 6656 | 214.85 | 34.95 | 187.97 | 24.77 | 7.40 GiB |
+| Turbo v3 — 192K (Safe) | 192K | 0/40 | Q4/Q4 | 5 (0.5) | 2816 / 6144 | 211.69 | 32.28 | 180.22 | 22.21 | 6.76 GiB |
+| Turbo v3 — 256K (Máximo) | 256K | 0/40 | Q4/Q4 | 5 (0.5) | 2176 / 5120 | 186.00 | 24.18 | 170.49 | 19.11 | 7.34 GiB |
+| **Quasar v4 — 32K (Pico, `blk.40` GPU)** | **32K** | **40/40** | **Q4/Q4** | **5 (0.5)** | **4544 / 7040** | **277.91** | **51.89** | **224.09** | **28.91** | **7.39 GiB** |
+| **Quasar v4 — 32K (`MTP2` Steady)** | **32K** | **40/40** | **Q4/Q4** | **2 (0)** | **4544 / 7040** | **279.48** | **46.99** | **226.88** | **31.86** | **7.39 GiB** |
+| **Quasar v4 — 64K (Diário 40/40)** | **64K** | **40/40** | **Q4/Q4** | **5 (0.5)** | **4224 / 7360** | **277.75** | **49.34** | **225.78** | **28.05** | **7.46 GiB** |
+| **Quasar v4 — 64K (Prompt Real 27.053t)** | **64K** | **40/40** | **Q4/Q4** | **5 (0.5)** | **4224 / 7360** | **187.21** *(27K)* | **23.22** *(27K)* | — | — | **7.54 GiB** |
+| **Quasar v4 — 128K (Agêntico)** | **128K** | **33/40** | **Q4/Q4** | **5 (0.5)** | **3200 / 7000** | **265.37** | **41.85** | **216.52** | **25.33** | **7.41 GiB** |
+| **Quasar v4 — 192K (Safe)** | **192K** | **26/40** | **Q4/Q4** | **5 (0.5)** | **2688 / 5632** | **240.54** | **34.70** | **197.14** | **22.12** | **6.65 GiB** |
+| **Quasar v4 — 256K (Máximo Contexto)** | **256K** | **23/40** | **Q4/Q4** | **5 (0.5)** | **2176 / 5120** | **201.84** | **28.88** | **191.70** | **19.57** | **7.35 GiB** |
+
+---
+
+## 5. Launchers Prontos (`~/qwen4-ember-lab/` e `launchers/`)
+- `run-qwen4-turbo-32k.sh` (**`51,89 TG / 277,91 PP`** em `MTP5`; use `MTP_DRAFT=2 MTP_PMIN=0` para **`46,99 TG / 279,48 PP`** e `31,86 TG` em `6,2K`, ou `KV_QUALITY=1` para `KV Q8/Q4`)
+- `run-qwen4-turbo-64k.sh` *(recomendado para uso diário — `40/40` zero-sync: **`49,34 TG / 277,75 PP`**, `27K` em `187,21 PP / 23,22 TG`)*
+- `run-qwen4-turbo-128k.sh` *(agêntico longo: **`41,85 TG / 265,37 PP`**, `+19,7%` TG e `+23,5%` PP vs v3)*
+- `run-qwen4-turbo-192k.sh` *(safe: **`34,70 TG / 240,54 PP`**)*
+- `run-qwen4-turbo-256k.sh` *(contexto máximo: **`28,88 TG / 201,84 PP`**, `+19,4%` TG vs v3)*
+
+## 6. Checkpoints & Patches
+- `~/qwen4-ember-lab/checkpoint-turbo-v1/` (v1 imutável)
+- `~/qwen4-ember-lab/checkpoint-turbo-v2/` (v2 imutável)
+- `~/qwen4-ember-lab/checkpoint-turbo-v3/` (v3 imutável com `SHA256SUMS`)
+- `~/qwen4-ember-lab/checkpoint-turbo-v4/` (**v4 final imutável com `SHA256SUMS`, 36 arquivos verificados OK**)
+- `~/qwen4-ember-lab/qwen4-polaris-turbo-v4.patch` / `patches/polaris-quasar.patch` (patch consolidado v4 validado com `git apply --check` sobre `0a59041a`)
