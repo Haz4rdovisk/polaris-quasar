@@ -175,7 +175,9 @@ void calc_superblock_cold(const uint a_offset, const uint b_offset, const uint i
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const bool use_batch_z = (p.expert_i1 == 0xFFFFFFFFu);
+    const uint cur_i1    = use_batch_z ? gl_WorkGroupID.z : p.expert_i1;
+    const uint first_row = NUM_ROWS * (use_batch_z ? gl_WorkGroupID.x : (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z));
     init_iq_shmem(gl_WorkGroupSize);
     if (first_row >= p.stride_d) {
         return;
@@ -183,14 +185,14 @@ void main() {
     const uint num_rows = min(NUM_ROWS, p.stride_d - first_row);
 
     const uint expert_i0 = gl_WorkGroupID.y;
-    const int  expert    = data_ids[expert_i0 + p.expert_i1 * p.nbi1];
+    const int  expert    = data_ids[expert_i0 + cur_i1 * p.nbi1];
     const bool expert_skip = (expert == -1);
     const bool expert_cold = (expert <= -2);
     const uint expert_id   = expert_skip ? 0u : (expert_cold ? uint(-(expert + 2)) : uint(expert));
 
     const uint a_offset = expert_id * (p.batch_stride_a / QUANT_K);
-    const uint b_offset = (expert_i0 % p.ne11) * p.stride_b + p.expert_i1 * p.batch_stride_b;
-    const uint d_offset = expert_i0 * p.stride_d + p.expert_i1 * p.batch_stride_d;
+    const uint b_offset = (expert_i0 % p.ne11) * p.stride_b + cur_i1 * p.batch_stride_b;
+    const uint d_offset = expert_i0 * p.stride_d + cur_i1 * p.batch_stride_d;
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
     const uint blocks_per_wg = gl_WorkGroupSize.x / TPB;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Qwen4-35B-A3B Polaris Quasar v4 Launcher (64K)
+# Qwen4-35B-A3B Polaris Quasar v5 Launcher (64K)
 # OpenAI-compatible API via llama-server (RX 590 8GB + i7-7700 + 16GB DDR4)
 # Override any option via env vars:
 #   HOST, PORT, MTP_DRAFT (default 5), MTP_PMIN (default 0.5),
@@ -24,6 +24,10 @@ GPU_MTP="${GPU_MTP:-1}"
 KV_QUALITY="${KV_QUALITY:-0}"
 HYBRID_GTT="${HYBRID_GTT:-1}"
 FUSE_SWIGLU="${FUSE_SWIGLU:-1}"
+HYBRID_PREFILL="${HYBRID_PREFILL:-1}"
+DRAFT_VOCAB="${DRAFT_VOCAB:-98304}"
+FAST_DRAFT_SAMPLE="${FAST_DRAFT_SAMPLE:-1}"
+BACKEND_SAMPLING="${BACKEND_SAMPLING:-1}"
 
 if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
@@ -64,14 +68,17 @@ export EMBER_VK_GTT_EXPERTS_MIB="$GTT_MIB"
 export GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1
 export EMBER_MOE_HYBRID_GTT="$HYBRID_GTT"
 export EMBER_VK_FUSE_MMID_SWIGLU="$FUSE_SWIGLU"
+export EMBER_MOE_HYBRID_PREFILL="$HYBRID_PREFILL"
+export EMBER_MTP_DRAFT_VOCAB="$DRAFT_VOCAB"
+export EMBER_FAST_DRAFT_SAMPLE="$FAST_DRAFT_SAMPLE"
 
 OT_SPEC='token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 if [[ "$GPU_MTP" == "1" ]]; then
     OT_SPEC='blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 fi
 
-echo "Starting Qwen4-35B-A3B Polaris Quasar v4 (64K) on http://$HOST:$PORT"
-echo "  ctx=$CTX | kv=$CTK/$CTV | moe_cache=${CACHE_MIB}MiB | gtt_hybrid=${GTT_MIB}MiB (hybrid=$HYBRID_GTT, swiglu=$FUSE_SWIGLU) | gpu_mtp=$GPU_MTP | ub=$UB | mtp=$MTP_DRAFT (p_min=$MTP_PMIN)"
+echo "Starting Qwen4-35B-A3B Polaris Quasar v5 (64K) on http://$HOST:$PORT"
+echo "  ctx=$CTX | kv=$CTK/$CTV | moe_cache=${CACHE_MIB}MiB | gtt_hybrid=${GTT_MIB}MiB (hybrid=$HYBRID_GTT, swiglu=$FUSE_SWIGLU, hybrid_pf=$HYBRID_PREFILL, draft_vocab=$DRAFT_VOCAB) | gpu_mtp=$GPU_MTP | ub=$UB | mtp=$MTP_DRAFT (p_min=$MTP_PMIN)"
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \
@@ -95,5 +102,6 @@ exec "$BIN_DIR/llama-server" \
     --spec-draft-p-min "$MTP_PMIN" \
     --spec-draft-type-k "$CTK" --spec-draft-type-v "$CTV" \
     --jinja \
+    $([[ "$BACKEND_SAMPLING" == "1" ]] && echo "--backend-sampling") \
     ${EXTRA_ARGS:-} \
     "$@"

@@ -39,6 +39,7 @@ def main():
     ap.add_argument("--gpu-mtp", type=int, default=1)
     ap.add_argument("--port", type=int, default=8097)
     ap.add_argument("--env", action="append", default=[])
+    ap.add_argument("--extra", default="")
     ap.add_argument("--trials", default="mix-warm:mix:32,mix-meas1:mix:128,mix-meas2:mix:128,long4k-meas:long4k:128")
     args = ap.parse_args()
 

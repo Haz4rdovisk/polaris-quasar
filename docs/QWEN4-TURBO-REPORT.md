@@ -108,4 +108,47 @@ Perfilamento completo via `GGML_VK_PERF_LOGGER=1` + inventário exato de bytes d
 | **Decode Pico (`MTP5`)** | **`51.89 t/s`** | `109.7 t/s` *(137.8 c/ dedup)* | `117.2 t/s` | **47.3%** *(37.7%)* | **44.3%** | **Cliff `4.0–4.9×` em `NUM_COLS=6`** (`~423 ms`!) + MoE `batch=6` sem dedup + 5× draft `248K` D2H |
 | **Prefill `1836t` (`MTP5` / `NO-MTP`)** | **`277.9` / `291.3 t/s`** | `420 t/s` *(622 c/ overlap)* | `1055 t/s` | **66.1% / 69.3%** | **26.3% / 27.6%** | `MUL_MAT_ID` prefill (`26–29%` TFLOPS) + `hc_down_inject` (`18%` TFLOPS) + `blk.40` (`+363 ms`) |
 
-> Blueprint completo da **Polaris Quasar v5** (metas **`65–75+ t/s` TG em 32K/64K**, **`54–60 t/s` em MTP2 steady**, **`330–365+ t/s` PP**, preservando `0,00%` Δ PPL) documentado em [`docs/HANDOFF-V5.md`](HANDOFF-V5.md).
+> Blueprint completo da **Polaris Quasar v5** documentado em [`docs/HANDOFF-V5.md`](HANDOFF-V5.md).
+
+---
+
+## 8. Polaris Quasar v5 — Implementação, Matriz Final Validada & Novo % do Teto RX 590
+
+A **Polaris Quasar v5** consolidou 5 avanços estruturais de engenharia sobre a v4, preservando **`0,0000%` Δ PPL** (`4,6932` em KV Q8/Q4 e `4,7630` em KV Q4/Q4) e estabilidade completa de `32K` a `256K`:
+
+1. **V5-4C — Zero-Sync Hybrid GTT Prefill (`EMBER_MOE_HYBRID_PREFILL=1`):** Estendeu a leitura direta de cold-bank GTT (via bit-31 do `count_experts.comp` + `HYBRID_COLD_BANK` em `mul_mm.comp` / `mul_mm_funcs.glsl` para os 6 tipos MoE `IQ3_S / IQ2_S / IQ3_XXS / IQ2_XXS / IQ2_XS / IQ1_M`) para o **prefill de batches grandes (`n > 8`)**. Eliminou **246 splits síncronos CPU↔GPU** e cópias de staging de `7,0 GiB/ubatch` -> prefill `1836t` saltou para **`298,10 t/s` (`+20,2 t/s`)**, `6238t` saltou para **`261,71 t/s` (`+37,6 t/s`, `+16,8%`)** e `256K` explodiu para **`250,20 t/s` (`+48,4 t/s`, `+24,0%`)**, 100% bit-exact.
+2. **V5-3A — Zero-Copy MTP Draft Vocab Slicing (`EMBER_MTP_DRAFT_VOCAB=98304`):** `ggml_view_2d` sem cópia (`0 MiB` VRAM extra) das primeiras `98.304` linhas de `model.output` (`248.320` total) exclusivamente no `graph_mtp` (`blk.40`), enquanto a verificação do target continua usando os `248.320` tokens completos. Derrubou o LM Head do draft de `160 ms -> 62 ms` (**`1,37 ms/passo`**, `2,3×` mais rápido), mantendo **`100,00%` de aceitação (`105/105`, mean len `6,00`)** e viabilizando **`MTP7` a `56,39 t/s`**.
+3. **V5-3B — Fast Top-K Draft Sampler (`EMBER_FAST_DRAFT_SAMPLE=1`) + `--backend-sampling`:** Substituiu a alocação de `3 MiB` (`llama_token_data[248320]`) + `std::nth_element` na CPU por passo de draft em `common/speculative.cpp` por varredura linear AVX2 direta em `98.304` floats (ou `argmax` puro quando `p_min=0`), com preenchimento único de `-INFINITY` em `src/llama-context.cpp`.
+4. **V5-2B/2D — Fused SwiGLU 40/40 (100% do MoE Trunk):** Expandiu o shader fundido `gate + up + SwiGLU` (VRAM + Hybrid GTT, FMA bit-exact) das 30 camadas `IQ3_S` da v4 para **todas as 40/40 camadas trunk** (`IQ3_S`, `IQ2_S`, `IQ3_XXS`, `IQ2_XXS`, `IQ2_XS`, `IQ1_M`).
+5. **V5-1C — Fix do Spec-Constant `#if NUM_COLS <= 4` (`q4_k / q5_k / q6_k`) + Polaris10 Narrow-N Tiled `IQ4_XS` (`BM=32, BN=8, BK=32`):** Corrigiu o bug de pré-processador em `mul_mat_vec_{q4_k,q5_k,q6_k}.comp` mantendo `rm_kq=4` (**LM Head Q4_K `n=6`: `124,86 -> 105,47 ms`, `-19,4 ms`**) e roteou `IQ4_XS (n=5..8)` para tile narrow-N dedicado (**`-32,6 ms`**).
+
+*(Experimentos empiricamente descartados e removidos do patch final: `count_experts` Grouped Hybrid no decode `-4,67 t/s`; `rm_kq=2` em wide batch `-2,53 t/s`; `split_k` em `hc_down_inject` que alterou 1 ULP na aceitação do draft; `ub=1536/2048` que excedeu o teto físico de `7,75 GiB` VRAM.)*
+
+### Matriz Final Validada — Polaris Quasar v5 (`OPT_V1`, `k=8`, `MCLK=2000 MHz`)
+
+| Perfil | Contexto | Zero-Sync | KV | MTP (`p_min`) | `1836t` PP | `1836t` TG | Longo PP / TG | Peak VRAM | Δ vs v4 |
+|---|---:|---|---|---|---:|---:|---|---:|---|
+| **Quasar v5 — 32K Peak (`MTP5`)** | **32K** | **40/40** | Q4/Q4 | 5 (0.5) | **298.10 t/s** | **55.54 t/s** | `6,2K`: **261.71 PP** / 28.55 TG | 7.39 GiB | **`+3,65 TG (+7,0%)` / `+20,2 PP`** |
+| **Quasar v5 — 32K Max (`MTP7`)** | **32K** | **40/40** | Q4/Q4 | 7 (0.5) | **298.24 t/s** | **56.39 t/s** | `6,2K`: **261.23 PP** / 27.35 TG | 7.41 GiB | **`+4,50 TG (+8,7%)`** vs v4 MTP5 |
+| **Quasar v5 — 32K Steady (`MTP2`)** | **32K** | **40/40** | Q4/Q4 | 2 (0) | **296.83 t/s** | **48.50 t/s** | `6,2K`: **261.17 PP / 33.06 TG** | 7.38 GiB | **`+1,51 TG` / `+17,4 PP`** *(hash bit-exact)* |
+| **Quasar v5 — 64K Diário** | **64K** | **40/40** | Q4/Q4 | 5 (0.5) | **295.55 t/s** | **51.77 t/s** | `27K`: **190.08 PP / 22.91 TG** | 7.48 / 7.59 GiB | **`+2,43 TG (+4,9%)` / `+17,8 PP`** *(27K bit-exact)* |
+| **Quasar v5 — 128K Agêntico** | **128K** | **33/40** | Q4/Q4 | 5 (0.5) | 241.66 t/s* | **42.86 t/s** | — | 7.40 GiB | **`+1,01 TG (+2,4%)`** |
+| **Quasar v5 — 192K Safe** | **192K** | **26/40** | Q4/Q4 | 5 (0.5) | 218.72 t/s* | **36.60 t/s** | — | 7.09 GiB | **`+1,90 TG (+5,5%)`** |
+| **Quasar v5 — 256K Máximo** | **256K** | **23/40** | Q4/Q4 | 5 (0.5) | **250.20 t/s** | **32.22 t/s** | — | 7.82 GiB | **`+3,34 TG (+11,6%)` / `+48,4 PP (+24,0%)`** |
+
+### Gate de Qualidade v5 (`llama-perplexity`, `-c 512 --chunks 8`)
+- **KV `Q8_0 / Q4_0`:** **`4.6932 +/- 0.22504`** (**`0,0000%` Δ PPL vs v3/v4**)
+- **KV `Q4_0 / Q4_0`:** **`4.7630 +/- 0.23153`** (**`0,0000%` Δ PPL vs v3/v4**)
+
+### Evolução do Aproveitamento do Teto Físico da RX 590 (v4 -> v5)
+
+| Regime (32K `OPT_V1`) | v4 | **v5** | Teto Efetivo Real | **% Teto Efetivo (v4 -> v5)** |
+|---|---:|---:|---:|---|
+| **Decode Steady (`MTP2`)** | `46.99 t/s` | **`48.50 t/s`** | `102.9 t/s` | `45.7%` -> **`47.1%`** |
+| **Decode Pico (`MTP5`)** | `51.89 t/s` | **`55.54 t/s`** | `109.7 t/s` | `47.3%` -> **`50.6%`** *(+3,3 pp)* |
+| **Decode Máximo (`MTP7`)** | — | **`56.39 t/s`** | `109.7 t/s` | **`51.4%`** *(+4,1 pp vs v4)* |
+| **Prefill `1836t` (`MTP5`)** | `277.91 t/s` | **`298.10 t/s`** | `420.0 t/s` | `66.1%` -> **`71.0%`** *(+4,9 pp)* |
+
+### Checkpoint Imutável v5
+- `~/qwen4-ember-lab/checkpoint-turbo-v5/` (**45 arquivos verificados via `sha256sum -c SHA256SUMS`**)
+- `~/qwen4-ember-lab/checkpoint-turbo-v5/qwen4-polaris-turbo-v5.patch` / `patches/polaris-quasar.patch` (`454.788` bytes, validado com `git apply --check` sobre `0a59041a`).
