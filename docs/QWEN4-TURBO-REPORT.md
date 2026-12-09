@@ -92,3 +92,20 @@
 - `~/qwen4-ember-lab/checkpoint-turbo-v3/` (v3 imutável com `SHA256SUMS`)
 - `~/qwen4-ember-lab/checkpoint-turbo-v4/` (**v4 final imutável com `SHA256SUMS`, 36 arquivos verificados OK**)
 - `~/qwen4-ember-lab/qwen4-polaris-turbo-v4.patch` / `patches/polaris-quasar.patch` (patch consolidado v4 validado com `git apply --check` sobre `0a59041a`)
+
+---
+
+## 7. Auditoria de Aproveitamento do Teto de Hardware (Roofline RX 590) & Proposta v5
+
+Perfilamento completo via `GGML_VK_PERF_LOGGER=1` + inventário exato de bytes da `OPT_V1` (`1.479,08 MiB` denso GPU, `360,88 MiB` MoE ativo `k=8`, `45,74 MiB` + `272,81 MiB` LM Head por passo de draft `blk.40`) sobre a RX 590 (`SCLK 1545 MHz / 7.12 TFLOPS`, `MCLK 2000 MHz / 256 GB/s`, `PCIe 3.0 x16 / 10.40 GB/s` medidos):
+
+| Regime (32K `OPT_V1`) | Medido v4 | Teto Efetivo Real *(218 GB/s + 10.4 GB/s / 4.2 TFLOPS)* | Teto Teórico *(256 GB/s / 7.12 TFLOPS)* | **% Teto Efetivo** | **% Teto Teórico** | Principal Gargalo Medido |
+|---|---:|---:|---:|---:|---:|---|
+| **PCIe GTT Direto (shader)** | **`10.40 GB/s`** | `10.45 GB/s` | `15.75 GB/s` | **99.5%** | **66.0%** | Saturado no teto físico PCIe |
+| **VRAM GDDR5 (`LM Head n=1`)** | **`194.7 GB/s`** | `~218.0 GB/s` | `256.0 GB/s` | **89.3%** | **76.1%** | Perto do teto em `n=1`, mas cai p/ `48 GB/s` em `n=6` |
+| **Decode Puro (`n=1`, sem MTP)** | `~31.5 t/s` *(29.32 c/ perf)* | `79.2 t/s` | `88.2 t/s` | **39.8%** | **35.7%** | `>1.000` micro-dispatches elementwise/tok (`28.1%` GPU) |
+| **Decode Steady (`MTP2`)** | **`46.99 t/s`** | `102.9 t/s` | `111.4 t/s` | **45.7%** | **42.2%** | Dense `n=3` + MoE sem dedup + 2× D2H `993 KB` logits |
+| **Decode Pico (`MTP5`)** | **`51.89 t/s`** | `109.7 t/s` *(137.8 c/ dedup)* | `117.2 t/s` | **47.3%** *(37.7%)* | **44.3%** | **Cliff `4.0–4.9×` em `NUM_COLS=6`** (`~423 ms`!) + MoE `batch=6` sem dedup + 5× draft `248K` D2H |
+| **Prefill `1836t` (`MTP5` / `NO-MTP`)** | **`277.9` / `291.3 t/s`** | `420 t/s` *(622 c/ overlap)* | `1055 t/s` | **66.1% / 69.3%** | **26.3% / 27.6%** | `MUL_MAT_ID` prefill (`26–29%` TFLOPS) + `hc_down_inject` (`18%` TFLOPS) + `blk.40` (`+363 ms`) |
+
+> Blueprint completo da **Polaris Quasar v5** (metas **`65–75+ t/s` TG em 32K/64K**, **`54–60 t/s` em MTP2 steady**, **`330–365+ t/s` PP**, preservando `0,00%` Δ PPL) documentado em [`docs/HANDOFF-V5.md`](HANDOFF-V5.md).
