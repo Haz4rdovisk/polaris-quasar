@@ -83,7 +83,7 @@ exec "$BIN_DIR/llama-server" \
     -lm auto \
     -lzm on \
     --poll 100 \
-    --cache-ram 512 \
+    --cache-ram 0 \
     --spec-type draft-mtp \
     --spec-draft-n-max "$MTP_DRAFT" \
     --spec-draft-p-min "$MTP_PMIN" \

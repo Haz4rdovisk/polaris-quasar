@@ -29,9 +29,9 @@ if [[ "$KV_QUALITY" == "1" ]]; then
 else
     CTK="q4_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-3968}"
+    CACHE_MIB="${CACHE_MIB:-4096}"
 fi
-GTT_MIB="${GTT_MIB:-6144}"
+GTT_MIB="${GTT_MIB:-6800}"
 
 for f in "$BIN_DIR/llama-server" "$MODEL" "$PLE"; do
     if [[ ! -r "$f" ]]; then
@@ -83,7 +83,7 @@ exec "$BIN_DIR/llama-server" \
     -lm auto \
     -lzm on \
     --poll 100 \
-    --cache-ram 512 \
+    --cache-ram 0 \
     --spec-type draft-mtp \
     --spec-draft-n-max "$MTP_DRAFT" \
     --spec-draft-p-min "$MTP_PMIN" \
