@@ -106,8 +106,9 @@ Com `GGML_VK_PERF_LOGGER=1` na v3 (`32K`, `MTP2`, `128` tokens):
 4. **`IQ4_XS` com `rm_kq=4`:** Regrediu `+0,75 ms/tok` (`82 -> 152 ms`). Manter `rm_iq=8` em `IQ4_XS`.
 5. **`Q4_K` com `NUM_ROWS=1` em `m=260, k=8192`:** Sem ganho (`94,3 -> 93,6 ms`), pois quadruplica leituras de `B`.
 6. **Requantizar `attn/ssm` para `Q4_K` (`OPT_V3A`):** Subiu PPL de `4,6932 -> 4,7917` (`+2,1%`, rejeitado).
-7. **Ordem de `-ot` vs `-cmoe`:** `llama.cpp` usa *first-match-wins*. `-ot 'blk\.40\.ffn_.*_exps\.weight=Vulkan0'` **precisa** vir **antes** de `-cmoe`.
+7. **Ordem e formato de `-ot` vs `-cmoe`:** `llama.cpp` usa *first-match-wins* e descarta flags `-ot` repetidas (`DEPRECATED: only last value will be used`). Passar **um único `-ot` separado por vírgula antes de `-cmoe`**: `-ot 'blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'`.
 8. **Rodar GGUF grande em NTFS (`/mnt/windows-d`):** Causa thrashing pesado no `ntfs3`. Modelos de inferência precisam estar no Btrfs nativo (`~/models/`).
+9. **`--cache-ram` padrão (`8192 MiB`) em 16 GB de RAM:** Em sessões longas (`33K+` tokens) seguidas de troca de chat, o prompt-cache RAM salva checkpoints de gigabytes e joga `3+ GiB` de experts no `zram` swap, derrubando a velocidade para `6–11 t/s`. Usar **`--cache-ram 0`** nos launchers (o KV ativo da sessão atual já fica 100% na VRAM em `slot 0` com `f_keep=1.000`).
 
 ---
 
