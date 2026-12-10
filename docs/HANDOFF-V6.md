@@ -65,7 +65,8 @@
 
 Antes mesmo da Fase 0 sintética, uma sessão real completa no OpenCode em `high effort` (criação de jogo 3D artesanal em Three.js, `3.333+` linhas em 7 módulos, `64K` diário) gerou **evidência empírica direta de produção** (`100` turns, `166.44 min` de GPU ativa, `74.0°C` estável, zero crash/OOM):
 
-- **Split real de tempo GPU:** **Decode = `76.7%` (`7.661s` / `234.016` tok @ `30.54 t/s` média)** vs **Prefill = `23.3%` (`2.325s` / `386.942` tok @ `166.4 t/s` média)**.
+- **Split real de tempo GPU (64K `40/40`):** **Decode = `76.7%` (`7.661s` / `234.016` tok @ `30.54 t/s` média)** vs **Prefill = `23.3%` (`2.325s` / `386.942` tok @ `166.4 t/s` média)**.
+- **Telemetria ao vivo no `128K` (`33/40`, `27K+` contexto, `high effort`):** `25.95 t/s` de média (`mean_len = 3.50`, `19–32 t/s` instantâneo), Prefill `162.5 t/s` (`1898t` sobre `27K` KV), **`136 graph reallocs` em 1 único turn** e `backend sampling` desativado pela grammar. Mesmo com `gpu_busy_percent = 92%`, o aproveitamento efetivo da banda de `256 GB/s` da RX 590 no uso real ainda está em **apenas `~30–35%`**!
 - **Escala de contexto no Decode (QSA + Hybrid GTT `40/40`):** `32–48K` = `32.09 t/s` (`mean_len 3.84`) vs `48–64K` = **`31.00 t/s`** (`mean_len 3.69`) — **apenas `-3.4%` dobrando o contexto até 64K!** O gargalo de `76.7%` do tempo é o **piso de alta entropia** (`mean_len 2.5–3.5`: `116.320` tokens @ `27.06 t/s`, principalmente os `~101K` tokens de `<reasoning>`).
 
 ### 5 Pontos-Chave Descobertos em Produção que Entram como P0/P1 na V6:
@@ -149,18 +150,48 @@ Instrumentar temporariamente (ou perfilar via `perf record -g` / `clock_gettime(
 
 ---
 
-## 5. Metas Alvo da Polaris Quasar v6 (Sujeitas à Recalibração na Fase 0)
+### 4.5 Apostas Ousadas / Moonshots Arquiteturais (Não Se Limitar a Ganhos Incrementais!)
+> **Diretriz explícita do usuário:** não se acomodar em micro-otimizações nem parar ao encostar nos `40 t/s` — usar a Fase 0 para abrir caminho para **saltos estruturais reais** que aproveitem a RX 590 perto do limite físico em todos os contextos!
+
+1. **Draft-on-GPU Zero-Roundtrip Speculative Loop (`ctx_dft` 100% na GPU):**
+   - Hoje cada passo do draft (`5–7×` por verify!) faz roundtrip CPU -> build/submit Vulkan -> `vkWaitForFences` -> D2H de `384 KiB` de logits -> amostragem CPU -> próximo token.
+   - **Aposta ousada:** rodar a cadeia de `k` passos do `blk.40` com **argmax/top-1 + threshold `p_min` direto em compute shader na GPU** (transferindo `8 bytes` ou encadeando os passos com 1 único sync/fence por ciclo MTP), atacando de uma vez a maior fatia dos `~475 ms` de Host+Sync!
+2. **Super-Kernel `BK=256` Multi-Coluna Zero-Spill (`Q4_K / Q5_K / Q6_K` em Wave64 LDS):**
+   - Hoje `LM Head n=6` cai de `194.7 GB/s -> 54.8 GB/s` (**`3.5×` abaixo da banda real da placa!**).
+   - **Aposta ousada:** escrever kernel GCN/Polaris10 sob medida (decodificação cooperativa de 1 superblock `256` elems por wave em LDS/VGPR + multiplicação imediata pelas `n=2..8` colunas sem spill) para devolver `150–190 GB/s` em `n=3..6` — ganho imediato em **todos** os contextos (`32K -> 256K`)!
+3. **Grammar Lazy / Bypass Fast-Path para Reabilitar `--backend-sampling` em Agentes:**
+   - Hoje o OpenCode envia JSON tool schemas -> `llama-server` desliga `--backend-sampling` em **`99.3%` dos turns** (`136/137`), pagando D2H de `993 KB` + sampler CPU mesmo nos `95%` do texto que são `<reasoning>` ou resposta livre fora de `<tool_call>`!
+   - **Aposta ousada:** criar fast-path no `llama-server` / `common_sampler` que mantenha **GPU backend sampling ativo** fora dos blocos restritos pela grammar (ou faça filtro top-K na GPU antes de validar na grammar), eliminando o imposto agêntico no OpenCode.
+4. **Adaptive MTP Depth + Overlap Assíncrono (PCIe × VRAM):**
+   - **MTP Adaptativo por Entropia:** quando o modelo está em `<reasoning>` (alta entropia), cortar draft cedo se `p_top1` cair, evitando desperdiçar steps; quando está em código/estruturado (alta confiança), esticar `k=7..8` para voar acima de `65–75 t/s`!
+   - **Overlap real PCIe × GPU:** sobrepor prefetch/evict do MoE cache (ou cópias assíncronas em queue transfer) enquanto `attention` / `LM Head` executam na VRAM.
+5. **Empurrar o `128K` para perto de `40/40` Zero-Sync (Quebrar a Barreira das 7 Camadas Faltantes):**
+   - Hoje o `128K` fica em `33/40` zero-sync (perdendo ~5–9 t/s vs `64K`) porque `VRAM + GTT` aperta com o KV de `128K`.
+   - **Aposta ousada:** auditar todos os buffers de VRAM/GTT no `128K` (compute scratch, KV padding, duplicações, `blk.40` KV, `QSA` sparse KV ou compactação lossless/near-lossless que passe no Quality Gate) para tentar espremer **`37–40/40` camadas zero-sync no `128K`** — se couber, o `128K` dá um salto imediato pro patamar de velocidade do `64K`!
+6. **Cache de Grafos Multi-Batch (`n=1..8`) + `--cache-ram` Inteligente:**
+   - Zerar os `5.321` `graph reallocs` por sessão (`136` por turn!) e eliminar os re-prefills de `50s` quando o OpenCode dispara chamadas auxiliares (título/compaction).
+
+---
+
+## 5. Estrela-Guia & Metas Alvo da Polaris Quasar v6 (Sujeitas à Recalibração na Fase 0)
+
+> **ESTRELA-GUIA (NORTH STAR) DA V6 — USO REAL EM PIOR CENÁRIO:**
+> Alcançar **`~40+ t/s` de média bruta real mesmo no pior cenário agêntico** (`64K` contexto cheio, `high effort` com `<reasoning>` denso `mean_len 2.5–3.5`, grammar de tools ativa no OpenCode), com **efeito cascata automático** levantando `32K` (`45+ t/s` reais), `128K` (`35–40+ t/s` reais) e `192K–256K`.
+> **Regra de ambição:** `40 t/s` no pior cenário é o **piso desejado, NÃO um teto** — se uma arquitetura ousada permitir ir muito além (`45–50+ t/s` reais / `75–85+ t/s` pico) preservando **`0.0000%` Δ PPL**, ir com força total!
 
 | Perfil (`OPT_V1`, RX 590 8 GB) | v4 | v5 (Atual) | **Meta Realista v6** | **Meta Audaciosa v6** | % Teto Efetivo na v6 |
 |---|---:|---:|---:|---:|---:|
-| **32K Pico (`MTP5`)** | `51.89 t/s` | `55.54 t/s` | **`64–68 t/s`** | **`72–76 t/s`** | **~58%–69%** |
-| **32K Max (`MTP7`)** | — | `56.39 t/s` | **`67–72 t/s`** | **`76–82 t/s`** | **~61%–75%** |
-| **32K Steady (`MTP2`)** | `46.99 t/s` | `48.50 t/s` | **`54–58 t/s`** | **`60–63 t/s`** | **~52%–61%** |
-| **64K Diário (`40/40`)** | `49.34 t/s` | `51.77 t/s` | **`59–63 t/s`** | **`66–70 t/s`** | — |
-| **128K Agêntico** | `41.85 t/s` | `42.86 t/s` | **`48–52 t/s`** | **`55+ t/s`** | — |
-| **256K Máximo** | `28.88 t/s` | `32.22 t/s` | **`36–39 t/s`** | **`41+ t/s`** | — |
+| **64K Real Pior Cenário (`high effort` + tools)** | — | `~30.5 t/s` | **`38–42 t/s`** | **`44–50+ t/s`** | **Estrela-Guia!** |
+| **128K Real Pior Cenário (`high effort` + tools)** | — | `~26.0 t/s` | **`34–38 t/s`** | **`40–44+ t/s`** *(se `38–40/40`)* | **Cascata P0!** |
+| **32K Pico (`MTP5`)** | `51.89 t/s` | `55.54 t/s` | **`64–68 t/s`** | **`72–78+ t/s`** | **~58%–71%** |
+| **32K Max (`MTP7`)** | — | `56.39 t/s` | **`67–72 t/s`** | **`76–85+ t/s`** | **~61%–77%** |
+| **32K Steady (`MTP2`)** | `46.99 t/s` | `48.50 t/s` | **`54–58 t/s`** | **`60–65+ t/s`** | **~52%–63%** |
+| **64K Diário Pico (`40/40`)** | `49.34 t/s` | `51.77 t/s` | **`59–63 t/s`** | **`66–74+ t/s`** | — |
+| **128K Agêntico Pico** | `41.85 t/s` | `42.86 t/s` | **`48–52 t/s`** | **`55–62+ t/s`** | — |
+| **256K Máximo Pico** | `28.88 t/s` | `32.22 t/s` | **`36–39 t/s`** | **`41–46+ t/s`** | — |
 | **Prefill `1836t`** | `277.9 t/s` | `298.1 t/s` | **`340–360 t/s`** | **`375–400 t/s`** | **~81%–95%** |
-| **Prefill `6238t` (`long4k`)** | `224.1 t/s` | `261.7 t/s` | **`300–320 t/s`** | **`335+ t/s`** | — |
+| **Prefill `6238t` (`long4k`)** | `224.1 t/s` | `261.7 t/s` | **`300–320 t/s`** | **`335–360 t/s`** | — |
+| **Prefill Contexto Cheio (`30–50K` KV)** | — | `~164 t/s` | **`205–230 t/s`** | **`240–270 t/s`** | — |
 | **PPL Gate (`Q8/Q4` & `Q4/Q4`)** | `4.6932` / `4.7630` | `4.6932` / `4.7630` | **`4.6932` / `4.7630`** (`0.00%`) | **`4.6932` / `4.7630`** (`0.00%`) | Gate rígido |
 
 ---
