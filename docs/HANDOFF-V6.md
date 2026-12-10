@@ -61,6 +61,30 @@
 
 ---
 
+## 2.5 Achados Forenses de Produção Real (Maratona Agêntica 3h40 — `621K` Tokens no OpenCode)
+
+Antes mesmo da Fase 0 sintética, uma sessão real completa no OpenCode em `high effort` (criação de jogo 3D artesanal em Three.js, `3.333+` linhas em 7 módulos, `64K` diário) gerou **evidência empírica direta de produção** (`100` turns, `166.44 min` de GPU ativa, `74.0°C` estável, zero crash/OOM):
+
+- **Split real de tempo GPU:** **Decode = `76.7%` (`7.661s` / `234.016` tok @ `30.54 t/s` média)** vs **Prefill = `23.3%` (`2.325s` / `386.942` tok @ `166.4 t/s` média)**.
+- **Escala de contexto no Decode (QSA + Hybrid GTT `40/40`):** `32–48K` = `32.09 t/s` (`mean_len 3.84`) vs `48–64K` = **`31.00 t/s`** (`mean_len 3.69`) — **apenas `-3.4%` dobrando o contexto até 64K!** O gargalo de `76.7%` do tempo é o **piso de alta entropia** (`mean_len 2.5–3.5`: `116.320` tokens @ `27.06 t/s`, principalmente os `~101K` tokens de `<reasoning>`).
+
+### 5 Pontos-Chave Descobertos em Produção que Entram como P0/P1 na V6:
+1. **`--backend-sampling` desativado em `136 / 137` turns (`99.3%`) por causa da Grammar JSON de Tool Calling!**
+   - O OpenCode envia schemas de tools -> `llama-server` loga `backend sampling is not compatible with grammar, disabling` -> todo token volta pro sampler CPU + cópia D2H de `993 KB` de logits!
+   - **Ação V6:** investigar na Fase 0 quanto CPU/PCIe a grammar + CPU sampling custa por token e criar fast-path (ex: top-K/argmax GPU ou bypass de grammar fora de `<tool_call>`).
+2. **`+5.321` `graph reallocs` em 100 turns (`14.44%` de TODOS os grafos foram realocados!!):**
+   - Com `MTP5 (p_min=0.5)`, o tamanho do batch de verify oscila o tempo todo (`n = 1..6`). Como o `llama_context` guarda só 1 grafo anterior, cada variação força rebuild/realloc do grafo Vulkan (`5.321×`!).
+   - **Ação V6 (`V6-2C`):** cache de grafos por tamanho `n=1..6` ou reuso sem realloc -> zera `~5.000` realocações por sessão!
+3. **`35 / 132` LCP Prefix Misses (`f_keep` caindo até `0.22`) + `10` Compactions + `7` Checkpoint Erases -> `~33 min` só em re-prefills (`2K–10K+`)!**
+   - Com `-np 1` e `--cache-ram 0`, chamadas auxiliares (título, compaction) ou quebras de prefixo despejam o KV cache de `40K` tokens do slot único, forçando re-prefills de `10K+` tokens (`51s` cada)!
+   - **Ação V6 (`V6-6B`):** testar **`--cache-ram` calibrado (ex: `512–1024 MiB` na RAM livre)** para restaurar KV checkpoints em milissegundos em vez de 50s de re-prefill, **E** turbinar o perfil **`128K`** (evita as 10 compactions em sessões longas de `high effort`!).
+4. **Prefill em contexto cheio (`30K–50K` KV) cai de `298 t/s` para `164–178 t/s` (`-45%`):**
+   - Na Fase 0, perfilar `GGML_VK_PERF_LOGGER=1` **também com `30K–45K` de KV preenchido** (não apenas em `1836t` vazio!) para isolar quanto vem de `FLASH_ATTN_EXT` vs `lightning_indexer_fp32` vs `MUL_MAT_ID`.
+5. **Alavanca #1 do tempo real de relógio = subir o piso `mean_len 2.5–3.5` (`27.06 t/s -> 35–40 t/s`):**
+   - `50%` de todos os tokens gerados numa sessão real de `high effort` vivem na faixa `mean_len 2.5–3.5` (`n=3..4` verify + `n=1` draft). Portanto **`V6-1` (quebra do cliff `Q4_K/Q5_K` para `n=3..6`)** e **`V6-2` (Host/Sync/reallocs/grammar)** têm o maior impacto direto no tempo real do usuário!
+
+---
+
 ## 3. FASE 0 OBRIGATÓRIA — INVESTIGAÇÃO TOTAL DA V5 (Comece Por Aqui!)
 
 Antes de qualquer código de otimização, executar um diagnóstico de 4 pilares sobre o binário atual da **v5 (`93d36dd`)**:
