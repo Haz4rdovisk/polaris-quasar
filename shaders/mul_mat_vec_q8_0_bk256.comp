@@ -1,0 +1,91 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// 256 threads = 4 Wave64s, 8 threads/row -> BM=32 rows share ONE 256-elem B tile in LDS!
+// Each thread processes 1 exact block_q8_0 (32 elements) per BK=256 step.
+shared float s_b[NUM_COLS][264];
+
+void main() {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row_local = tid >> 3;
+    const uint ib32 = tid & 7u;
+    const uint first_row = 32u * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint row = first_row + row_local;
+    const bool row_valid = row < p.stride_d;
+
+    const uint num_bk256 = p.ncols / 256u;
+    const uint num_q8_per_row = p.ncols / 32u;
+    const uint s_load_idx = (tid & 31u) + (tid >> 5) * 33u;
+    const uint sb_off = ib32 * 33u;
+
+    FLOAT_TYPE acc[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        acc[j] = FLOAT_TYPE(0.0);
+    }
+
+    uint q_idx = a_offset + row * num_q8_per_row + ib32;
+    for (uint ib = 0u; ib < num_bk256; ++ib) {
+        const uint b_elem = b_offset + ib * 256u + tid;
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            s_b[j][s_load_idx] = float(data_b[j * p.batch_stride_b + b_elem]);
+        }
+        barrier();
+
+        if (row_valid) {
+            const FLOAT_TYPE d = FLOAT_TYPE(data_a[q_idx].d);
+            FLOAT_TYPE sum[NUM_COLS];
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                sum[j] = FLOAT_TYPE(0.0);
+            }
+
+            [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+                const uint16_t q01 = uint16_t(data_a_packed16[q_idx].qs[2u * l + 0u]);
+                const uint16_t q23 = uint16_t(data_a_packed16[q_idx].qs[2u * l + 1u]);
+                const i8vec4 qv = unpack8(int32_t(uint32_t(q01) | (uint32_t(q23) << 16)));
+                const FLOAT_TYPE qx = FLOAT_TYPE(qv.x);
+                const FLOAT_TYPE qy = FLOAT_TYPE(qv.y);
+                const FLOAT_TYPE qz = FLOAT_TYPE(qv.z);
+                const FLOAT_TYPE qw = FLOAT_TYPE(qv.w);
+                const uint p0 = sb_off + 4u * l;
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    sum[j] = fma(FLOAT_TYPE(s_b[j][p0 + 0u]), qx,
+                             fma(FLOAT_TYPE(s_b[j][p0 + 1u]), qy,
+                             fma(FLOAT_TYPE(s_b[j][p0 + 2u]), qz,
+                             fma(FLOAT_TYPE(s_b[j][p0 + 3u]), qw,
+                             sum[j]))));
+                }
+            }
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                acc[j] = fma(d, sum[j], acc[j]);
+            }
+            q_idx += 8u;
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        acc[j] = subgroupClusteredAdd(acc[j], 8u);
+    }
+
+    if (ib32 == 0u && row_valid) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            APPLY_WEIGHT_SCALE(acc[j], row);
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                acc[j] += FLOAT_TYPE(data_fuse0[j * p.batch_stride_d + d_offset + row]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                acc[j] += FLOAT_TYPE(data_fuse1[j * p.batch_stride_d + d_offset + row]);
+            }
+            data_d[j * p.batch_stride_d + d_offset + row] = D_TYPE(acc[j]);
+        }
+    }
+}

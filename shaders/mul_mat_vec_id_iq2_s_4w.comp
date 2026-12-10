@@ -1,0 +1,105 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+#define USE_SUBGROUP_CLUSTERED 1
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+void calc_sb(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const bool is_cold) {
+    const uint y_idx = i * QUANT_K + 16u * itid;
+    const uint nibble_shift = 4u * (itid & 1u);
+    const uint ib32 = itid / 2u;
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+        float d; uint scale; uint qh; u8vec2 qs16; u8vec2 sign16;
+        if (is_cold) {
+            d      = float(data_a_cold[ibi].d);
+            scale  = (data_a_cold[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            qh     = data_a_cold[ibi].qh[ib32];
+            qs16   = unpack8(uint32_t(data_a_cold_packed16[ibi].qs[itid])).xy;
+            sign16 = unpack8(uint32_t(data_a_cold_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
+        } else {
+            d      = float(data_a[ibi].d);
+            scale  = (data_a[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            qh     = data_a[ibi].qh[ib32];
+            qs16   = unpack8(uint32_t(data_a_packed16[ibi].qs[itid])).xy;
+            sign16 = unpack8(uint32_t(data_a_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
+        }
+        const float db = d * (0.5f + float(scale)) * 0.25f;
+        [[unroll]] for (uint l = 0u; l < 2u; ++l) {
+            const uint8_t sign = sign16[l];
+            const uvec2 grid = iq2s_grid[uint(qs16[l]) | ((qh << (8u - nibble_shift - 2u * l)) & 0x300u)];
+            const vec4 grid0 = vec4(unpack8(grid.x));
+            const vec4 grid1 = vec4(unpack8(grid.y));
+            [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+                const vec4 b0 = vec4(data_b_v4[(j * p.batch_stride_b + b_offset + y_idx) / 4u + 2u * l + 0u]);
+                const vec4 b4 = vec4(data_b_v4[(j * p.batch_stride_b + b_offset + y_idx) / 4u + 2u * l + 1u]);
+                const FLOAT_TYPE sum =
+                    fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sign &   1u) != 0u ? -grid0.x : grid0.x),
+                    fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sign &   2u) != 0u ? -grid0.y : grid0.y),
+                    fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sign &   4u) != 0u ? -grid0.z : grid0.z),
+                    fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sign &   8u) != 0u ? -grid0.w : grid0.w),
+                    fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sign &  16u) != 0u ? -grid1.x : grid1.x),
+                    fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sign &  32u) != 0u ? -grid1.y : grid1.y),
+                    fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sign &  64u) != 0u ? -grid1.z : grid1.z),
+                    fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sign & 128u) != 0u ? -grid1.w : grid1.w),
+                    FLOAT_TYPE(0.0)))))))));
+                temp[j][n] = fma(db, sum, temp[j][n]);
+            }
+        }
+        ibi += num_blocks_per_row;
+    }
+}
+
+void main() {
+    init_iq_shmem(gl_WorkGroupSize);
+
+    const uint n_waves = BLOCK_SIZE >> 6;
+    const uint wave_id = gl_LocalInvocationID.x >> 6;
+    const uint tid     = gl_LocalInvocationID.x & 63u;
+
+    const uint wg_row_id = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z;
+    const uint first_row = NUM_ROWS * (wg_row_id * n_waves + wave_id);
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    const uint num_rows = min(NUM_ROWS, p.stride_d - first_row);
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0.0);
+        }
+    }
+
+    if (num_blocks_per_row == 2u && num_rows == NUM_ROWS && (NUM_ROWS & 1u) == 0u) {
+        const uint h_rows = NUM_ROWS >> 1;
+        const uint hid = tid >> 5;
+        const uint ltid = tid & 31u;
+        const uint h_itid = ltid & 15u;
+        const uint h_i = ltid >> 4;
+        const uint h_first = first_row + hid * h_rows;
+        calc_sb(a_offset, b_offset, h_itid, h_i, 2u, h_first, h_rows, expert_cold);
+        reduce_result_cluster32(temp, d_offset, h_first, h_rows, ltid);
+        return;
+    }
+
+    const uint itid = tid & 15u;
+    const uint ix   = tid >> 4;
+    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += 4u) {
+        calc_sb(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows, expert_cold);
+    }
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}

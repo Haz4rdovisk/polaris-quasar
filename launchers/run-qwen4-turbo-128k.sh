@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Qwen4-35B-A3B Polaris Quasar v5 Launcher (128K)
+# Qwen4-35B-A3B Polaris Quasar v6 Launcher (128K) — Ora-2.6bpw default
 # OpenAI-compatible API via llama-server (RX 590 8GB + i7-7700 + 16GB DDR4)
 # Override any option via env vars:
-#   HOST, PORT, MTP_DRAFT (default 5), MTP_PMIN (default 0.5),
+#   HOST, PORT, MODEL, PLE, MTP_DRAFT (default 5), MTP_PMIN (default 0.5),
 #   GPU_MTP (default 1), KV_QUALITY=0|1, HYBRID_GTT=1|0, FUSE_SWIGLU=1|0,
-#   UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
+#   CACHE_RAM (default 512 MiB), UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
 
 LAB="$HOME/qwen4-ember-lab"
 BIN_DIR="${BIN_DIR:-$LAB/llama.cpp/build/bin}"
-MODEL="${MODEL:-$HOME/models/Qwen4-ISTA-OPT/Qwen4-35B-A3B-ISTA-OPT-00001-of-00002.gguf}"
+MODEL="${MODEL:-/mnt/windows-d/qwen4-ember-models/Ora-2.6bpw/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf}"
 PLE="${PLE:-/mnt/windows-d/qwen4-ember-models/ISTA-IQ3_XXS/ngram/Qwen4-35B-A3B-ngram-Q4_0.gguf}"
 
 HOST="${HOST:-0.0.0.0}"
@@ -25,20 +25,21 @@ KV_QUALITY="${KV_QUALITY:-0}"
 HYBRID_GTT="${HYBRID_GTT:-1}"
 FUSE_SWIGLU="${FUSE_SWIGLU:-1}"
 HYBRID_PREFILL="${HYBRID_PREFILL:-1}"
-DRAFT_VOCAB="${DRAFT_VOCAB:-98304}"
+DRAFT_VOCAB="${DRAFT_VOCAB:-65536}"
 FAST_DRAFT_SAMPLE="${FAST_DRAFT_SAMPLE:-1}"
 BACKEND_SAMPLING="${BACKEND_SAMPLING:-1}"
+CACHE_RAM="${CACHE_RAM:-512}"
 
 if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-2816}"
-    GTT_MIB="${GTT_MIB:-7000}"
+    CACHE_MIB="${CACHE_MIB:-2688}"
+    GTT_MIB="${GTT_MIB:-6000}"
 else
     CTK="q4_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-3200}"
-    GTT_MIB="${GTT_MIB:-7000}"
+    CACHE_MIB="${CACHE_MIB:-3072}"
+    GTT_MIB="${GTT_MIB:-6000}"
 fi
 
 for f in "$BIN_DIR/llama-server" "$MODEL" "$PLE"; do
@@ -67,18 +68,29 @@ export EMBER_MOE_WEIGHTED_SLOTS=1
 export EMBER_VK_GTT_EXPERTS_MIB="$GTT_MIB"
 export GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1
 export EMBER_MOE_HYBRID_GTT="$HYBRID_GTT"
-export EMBER_VK_FUSE_MMID_SWIGLU="$FUSE_SWIGLU"
 export EMBER_MOE_HYBRID_PREFILL="$HYBRID_PREFILL"
+export EMBER_MOE_HYBRID_MIN_CRF="${EMBER_MOE_HYBRID_MIN_CRF:-1.05}"
+export EMBER_MOE_HYBRID_HALF_LIFE="${EMBER_MOE_HYBRID_HALF_LIFE:-64}"
+export EMBER_MOE_HYBRID_MAX_SWAPS="${EMBER_MOE_HYBRID_MAX_SWAPS:-4}"
+export EMBER_VK_FUSE_MMID_SWIGLU="$FUSE_SWIGLU"
+export EMBER_VK_BK256_LDS="${EMBER_VK_BK256_LDS:-2}"
+export EMBER_VK_BK256_Q5K_BM32="${EMBER_VK_BK256_Q5K_BM32:-1}"
+export EMBER_VK_GCN_NARROW_MIN_N="${EMBER_VK_GCN_NARROW_MIN_N:-0}"
+export EMBER_VK_FA_SPARSE_RATIO_DC="${EMBER_VK_FA_SPARSE_RATIO_DC:-2}"
+export EMBER_VK_FA_SPARSE_RATIO_PF="${EMBER_VK_FA_SPARSE_RATIO_PF:-4}"
 export EMBER_MTP_DRAFT_VOCAB="$DRAFT_VOCAB"
 export EMBER_FAST_DRAFT_SAMPLE="$FAST_DRAFT_SAMPLE"
+export EMBER_DECODE_RESERVE_N="${EMBER_DECODE_RESERVE_N:-8}"
+export EMBER_KV_PAD_LONG="${EMBER_KV_PAD_LONG:-1024}"
+export EMBER_LAZY_GRAMMAR_BACKEND_SAMPLING="${EMBER_LAZY_GRAMMAR_BACKEND_SAMPLING:-1}"
 
 OT_SPEC='token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 if [[ "$GPU_MTP" == "1" ]]; then
     OT_SPEC='blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 fi
 
-echo "Starting Qwen4-35B-A3B Polaris Quasar v5 (128K) on http://$HOST:$PORT"
-echo "  ctx=$CTX | kv=$CTK/$CTV | moe_cache=${CACHE_MIB}MiB | gtt_hybrid=${GTT_MIB}MiB (hybrid=$HYBRID_GTT, swiglu=$FUSE_SWIGLU, hybrid_pf=$HYBRID_PREFILL, draft_vocab=$DRAFT_VOCAB) | gpu_mtp=$GPU_MTP | ub=$UB | mtp=$MTP_DRAFT (p_min=$MTP_PMIN)"
+echo "Starting Qwen4-35B-A3B Polaris Quasar v6 (128K) on http://$HOST:$PORT"
+echo "  model=$(basename "$MODEL") | ctx=$CTX | kv=$CTK/$CTV | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | gpu_mtp=$GPU_MTP | ub=$UB | mtp=$MTP_DRAFT (p_min=$MTP_PMIN, draft_vocab=$DRAFT_VOCAB)"
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \
@@ -96,7 +108,7 @@ exec "$BIN_DIR/llama-server" \
     -lm auto \
     -lzm on \
     --poll 100 \
-    --cache-ram 0 \
+    --cache-ram "$CACHE_RAM" \
     --spec-type draft-mtp \
     --spec-draft-n-max "$MTP_DRAFT" \
     --spec-draft-p-min "$MTP_PMIN" \

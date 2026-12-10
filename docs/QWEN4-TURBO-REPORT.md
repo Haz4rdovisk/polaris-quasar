@@ -152,3 +152,43 @@ A **Polaris Quasar v5** consolidou 5 avanços estruturais de engenharia sobre a 
 ### Checkpoint Imutável v5
 - `~/qwen4-ember-lab/checkpoint-turbo-v5/` (**45 arquivos verificados via `sha256sum -c SHA256SUMS`**)
 - `~/qwen4-ember-lab/checkpoint-turbo-v5/qwen4-polaris-turbo-v5.patch` / `patches/polaris-quasar.patch` (`454.788` bytes, validado com `git apply --check` sobre `0a59041a`).
+
+
+---
+
+## Polaris Quasar v6 — Super-Kernels 4-Wave `BK=256` LDS-B, 4W `IQ2_S` + `40/40` Mixed SwiGLU, Sparse FA e OpenCode Hardening (`Ora-2.6bpw`)
+
+### 1. Resumo Executivo (v6 vs v5)
+Na v6, combinamos o quant **`Ora-2.6bpw`** (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, `9,000 MiB` MoE trunk, `-22.1%` vs `OPT_V1`, permitindo **`40/40` zero-sync até `128K`** e sobrando `2.55 GiB` de RAM para `--cache-ram`) com 5 sprints orientados por perfil real (`GGML_VK_PERF_LOGGER=1` + `GGML_VK_PIPELINE_STATS` no RADV ACO):
+
+| Perfil (`Ora-2.6bpw`) | Zero-Sync | V5 `OPT_V1` | V5 `Ora-2.6bpw` | **V6 `Ora-2.6bpw`** | Ganho vs V5 `OPT_V1` | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| **`32K MTP5` (`mix-meas2`)** | 40/40 | `55.54 / 298.10` | `61.41 / 316.35` | **`77.26 / 315.10 t/s`** | **`+39.1% TG`** | `7.49 GiB` |
+| **`32K MTP5` (`long4k 6.2K`)** | 40/40 | `28.55 / 261.71` | `32.58 / 280.20` | **`36.67 / 281.55 t/s`** | **`+28.4% TG`** | `7.52 GiB` |
+| **`32K MTP7` (`mix-meas2`)** | 40/40 | `56.39 / 298.24` | `63.10 / 316.69` | **`78.75 / 314.84 t/s`** | **`+39.7% TG`** | `7.48 GiB` |
+| **`32K MTP2` (`long4k 6.2K`)** | 40/40 | `33.06 / 261.17` | `31.72 / 280.0` | **`41.47 / 281.49 t/s`** | **`+25.4% TG`** | `7.52 GiB` |
+| **`64K MTP5` (`1.8K`)** | 40/40 | `51.77 / 295.55` | `59.82 / 315.07` | **`74.27 / 315.82 t/s`** | **`+43.5% TG`** | `7.49 GiB` |
+| **`64K MTP5` (`full27k 27K`)** | 40/40 | `22.91 / 190.08` | `34.33 / 201.56` | **`37.99 / 213.71 t/s`** | **`+65.8% TG / +12.4% PP`** | `7.59 GiB` |
+| **`128K MTP5` (`c=3072`)** | **40/40** | `42.86 / 241.66` | `48.28 / 312.89` | **`60.11 / 315.13 t/s`** | **`+40.2% TG / +30.4% PP`** | `7.37 GiB` |
+| **`192K MTP5` (`c=2560`)** | 36/40 | `36.60 / 218.72` | `41.84 / 286.95` | **`49.74 / 282.40 t/s`** | **`+35.9% TG / +29.1% PP`** | `6.69 GiB` |
+| **`256K MTP5` (`c=2048`)** | 31/40 | `32.22 / 250.20` | `37.17 / 275.84` | **`44.00 / 274.36 t/s`** | **`+36.6% TG / +9.7% PP`** | `6.86 GiB` |
+| **`OPT_V1` `32K MTP5` (sanidade)** | 40/40 | `55.54 / 298.10` | — | **`56.91 / 296.59 t/s`** | **`+2.5% TG`** | `7.40 GiB` |
+
+### 2. Arquitetura dos Sprints da v6
+1. **Sprint 1 — Sparse Flash Attention com KV Quantizado (`EMBER_VK_FA_SPARSE_RATIO_DC=2`, `_PF=4`):** corrigiu o threshold upstream (`min_ratio = 16`, que desligava DSA sparse até `32,832` tokens), acelerando `full27k` com bit-exactness total.
+2. **Sprint 2C — Super-Kernels 4-Wave `BK=256` LDS-B (`+12.25 t/s`):** 6 novos shaders (`iq4_xs`, `iq3_s`, `q5_k`, `q5_k_bm32`, `q4_k`, `q8_0`) que reduzem o uso de registradores de **`VGPR=256 (1 W/SIMD)`** para **`VGPR=40–64 (4–6 W/SIMD, 0 spills)`**, com carregamento cooperativo de `B` em LDS sem bank conflicts (`s_b[NUM_COLS][264]`) e redução `subgroupClusteredAdd`. Em `IQ4_XS m=12288 n=6`, o tempo caiu **`2.7×`** (`195.1 -> 72.4 ms`).
+3. **Sprint 3 — 4-Wave `IQ2_S` (`2 -> 4 W/SIMD`) + `40/40` Fused Mixed SwiGLU (`+1.8 t/s`):** 4 Wave64s compartilhando 1 única tabela `iq2s_grid` (`8 KiB -> 2 KiB/wave`) em `mul_mat_vec_id_iq2_s_swiglu.comp` + `mul_mat_vec_id_iq2_s_4w.comp`, somado a `mul_mat_vec_id_mixed_swiglu.comp` (3 variantes para as 15 camadas mistas do `Ora-2.6bpw` -> `0.0 ms` de gate+up não fundido).
+4. **Sprint 4 — `Q5_K BM=32` (2 rows/thread), `EMBER_MTP_DRAFT_VOCAB=65536` e `--backend-sampling` (`+2.4 t/s`):** reduziu pela metade o tráfego de L2 e barriers no `output.weight` (`VGPR=64`, `4 W/SIMD`), cortou em `-33%` o draft LM Head mantendo aceitação idêntica (`0.981` / `0.766`), e ativou `--backend-sampling` nos benchmarks.
+5. **Sprint 5 — OpenCode Production Hardening:**
+   - **`EMBER_LAZY_GRAMMAR_BACKEND_SAMPLING=1` (`include/llama.h`, `src/llama-sampler.cpp`, `common/sampling.{h,cpp}`, `tools/server/server-context.cpp`):** mantém GPU `--backend-sampling` ativo mesmo quando o parser XML do Qwen4 (`qwen3-coder.cpp`) ativa gramática com `grammar_lazy = false`, validando cada token em `O(1)` com fallback no pool top-K da GPU e fallback automático para CPU caso necessário (validado ao vivo com `temp=1.0`, `--reasoning on` e `tool_calls` JSON/XML válidos, `0` warnings).
+   - **`EMBER_DECODE_RESERVE_N=8` + `EMBER_KV_PAD_LONG=1024`:** evita realocações em escadinha durante oscilações de `n=2..8` no decode especulativo.
+   - **`--cache-ram 1024` (32K/64K) / `512` (128K–256K):** validado com **`98.9%` prefix hit (`2,092 / 2,115` tokens)** após chamadas auxiliares evictarem o slot ativo.
+
+### 3. Quality Gates de Perplexidade (`llama-perplexity`, 8 chunks `-c 512`, `k=8`)
+- **`Ora-2.6bpw` + KV `Q8_0/Q4_0`:** `4.8816 ± 0.23897` (**`0.0000%` Δ PPL** vs baseline `4.8816`)
+- **`Ora-2.6bpw` + KV `Q4_0/Q4_0`:** `4.8716 ± 0.23875` (**`0.0000%` Δ PPL** vs baseline `4.8716`)
+- **`OPT_V1` + KV `Q4_0/Q4_0`:** `4.7630 ± 0.23153` (**`0.0000%` Δ PPL** vs baseline `4.7630`)
+
+### 4. Artefatos & Checkpoint Imutável v6
+- `~/qwen4-ember-lab/checkpoint-turbo-v6/` (`53` arquivos com `SHA256SUMS`, binários, shaders e `qwen4-polaris-turbo-v6.patch` de `538.237` bytes validado com `git apply --check` sobre `0a59041a`).
+- Repositório local sincronizado: `patches/polaris-quasar.patch`, `shaders/` (`39` shaders), `launchers/run-qwen4-turbo-{32,64,128,192,256}k.sh`, `benchmarks/bench-v4.py`, `README.md` e `docs/QWEN4-TURBO-REPORT.md`.

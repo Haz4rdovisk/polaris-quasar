@@ -36,7 +36,7 @@ layout (push_constant) uniform parameter
     uint nbi1;
 } p;
 
-layout (constant_id = 0) const uint BLOCK_SIZE = 64;
+layout (constant_id = 0) const uint BLOCK_SIZE = 256;
 layout (constant_id = 1) const uint NUM_ROWS = 4;
 
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -171,10 +171,17 @@ void calc_superblock_cold(const uint a_offset, const uint b_offset, const uint i
 }
 
 void main() {
+    init_iq_shmem(gl_WorkGroupSize);
+
+    // Multi-wave LDS share: N_WAVES = BLOCK_SIZE / 64 waves share ONE 8 KiB iq2s_grid!
+    const uint n_waves = BLOCK_SIZE >> 6;
+    const uint wave_id = gl_LocalInvocationID.x >> 6;
+    const uint tid     = gl_LocalInvocationID.x & 63u;
+
     const bool use_batch_z = (p.expert_i1 == 0xFFFFFFFFu);
     const uint cur_i1    = use_batch_z ? gl_WorkGroupID.z : p.expert_i1;
-    const uint first_row = NUM_ROWS * (use_batch_z ? gl_WorkGroupID.x : (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z));
-    init_iq_shmem(gl_WorkGroupSize);
+    const uint wg_row_id = use_batch_z ? gl_WorkGroupID.x : (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint first_row = NUM_ROWS * (wg_row_id * n_waves + wave_id);
     if (first_row >= p.stride_d) {
         return;
     }
@@ -191,8 +198,7 @@ void main() {
     const uint d_offset = expert_i0 * p.stride_d + cur_i1 * p.batch_stride_d;
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
-    const uint blocks_per_wg = gl_WorkGroupSize.x / TPB;
-    const uint tid  = gl_LocalInvocationID.x;
+    const uint blocks_per_wave = 64u / TPB;
     const uint itid = tid % TPB;
     const uint ix   = tid / TPB;
 
@@ -202,11 +208,11 @@ void main() {
     }
 
     if (expert_cold) {
-        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wave) {
             calc_superblock_cold(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
         }
     } else {
-        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wave) {
             calc_superblock_vram(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
         }
     }

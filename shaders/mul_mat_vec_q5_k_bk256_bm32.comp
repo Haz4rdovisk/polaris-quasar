@@ -1,0 +1,191 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// 256 threads = 4 Wave64s, 16 threads/row, 2 rows/thread -> BM=32 rows share ONE 256-elem B superblock in LDS!
+// Cuts B loads from L2 and barriers in half vs BM=16 (key for Q5_K output.weight m=248320, k=2048).
+shared float s_b[NUM_COLS][256];
+
+void main() {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row_local = tid >> 4;
+    const uint itid = tid & 15u;
+    const uint first_row = 32u * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint row0 = first_row + row_local;
+    const uint row1 = row0 + 16u;
+    const bool valid0 = row0 < p.stride_d;
+    const bool valid1 = row1 < p.stride_d;
+
+    const uint il = itid / 4u;
+    const uint ir = itid - 4u * il;
+    const uint v_im = il / 2u;
+    const uint v_in = il % 2u;
+    const uint l0 = 4u * ir + 2u * v_in;
+    const uint q_offset = 32u * v_im + l0;
+    const uint y1_off = 64u * v_im + l0;
+    const uint y2_off = y1_off + 128u;
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    FLOAT_TYPE acc0[NUM_COLS];
+    FLOAT_TYPE acc1[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        acc0[j] = FLOAT_TYPE(0.0);
+        acc1[j] = FLOAT_TYPE(0.0);
+    }
+
+    uint ibi0 = a_offset + row0 * num_blocks_per_row;
+    uint ibi1 = a_offset + row1 * num_blocks_per_row;
+
+    for (uint ib = 0u; ib < num_blocks_per_row; ++ib) {
+        const uint b_elem = b_offset + ib * 256u + tid;
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            s_b[j][tid] = float(data_b[j * p.batch_stride_b + b_elem]);
+        }
+        barrier();
+
+        if (valid0) {
+            const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ibi0].dm);
+            const uint32_t scale0_u32 = data_a_packed16[ibi0].scales[v_im    ];
+            const uint32_t scale4_u32 = data_a_packed16[ibi0].scales[v_im + 2u];
+            const uint32_t scale8_u32 = data_a_packed16[ibi0].scales[v_im + 4u];
+            const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+            const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0u) >> 2;
+            const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3Fu));
+            const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0Fu) | scale_0_4_h));
+
+            const uint32_t qs0_16_u32  = uint32_t(data_a_packed16[ibi0].qs[q_offset / 2u])      | (uint32_t(data_a_packed16[ibi0].qs[q_offset / 2u +  8u]) << 16);
+            const uint32_t qs64_80_u32 = uint32_t(data_a_packed16[ibi0].qs[q_offset / 2u + 32u]) | (uint32_t(data_a_packed16[ibi0].qs[q_offset / 2u + 40u]) << 16);
+            uint32_t qs0_16_u32_lo4  = qs0_16_u32 & 0x0F0F0F0Fu;
+            uint32_t qs0_16_u32_hi4  = (qs0_16_u32 >> 4) & 0x0F0F0F0Fu;
+            uint32_t qs64_80_u32_lo4 = qs64_80_u32 & 0x0F0F0F0Fu;
+            uint32_t qs64_80_u32_hi4 = (qs64_80_u32 >> 4) & 0x0F0F0F0Fu;
+            const uint32_t qh = pack32(u16vec2(data_a_packed16[ibi0].qh[l0 / 2u], data_a_packed16[ibi0].qh[l0 / 2u + 8u]));
+            qs0_16_u32_lo4  += ((qh >> (2u * v_im)) & 0x01010101u) << 4;
+            qs0_16_u32_hi4  += ((qh >> (2u * v_im)) & 0x02020202u) << 3;
+            qs64_80_u32_lo4 += ((qh >> (2u * v_im)) & 0x10101010u);
+            qs64_80_u32_hi4 += ((qh >> (2u * v_im)) & 0x20202020u) >> 1;
+
+            const vec4 qlo1 = vec4(unpack8(qs0_16_u32_lo4));
+            const vec4 qhi1 = vec4(unpack8(qs0_16_u32_hi4));
+            const vec4 qlo2 = vec4(unpack8(qs64_80_u32_lo4));
+            const vec4 qhi2 = vec4(unpack8(qs64_80_u32_hi4));
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const float b10x = s_b[j][y1_off +  0u], b10y = s_b[j][y1_off +  1u];
+                const float b11x = s_b[j][y1_off + 16u], b11y = s_b[j][y1_off + 17u];
+                const float b12x = s_b[j][y1_off + 32u], b12y = s_b[j][y1_off + 33u];
+                const float b13x = s_b[j][y1_off + 48u], b13y = s_b[j][y1_off + 49u];
+                const float b20x = s_b[j][y2_off +  0u], b20y = s_b[j][y2_off +  1u];
+                const float b21x = s_b[j][y2_off + 16u], b21y = s_b[j][y2_off + 17u];
+                const float b22x = s_b[j][y2_off + 32u], b22y = s_b[j][y2_off + 33u];
+                const float b23x = s_b[j][y2_off + 48u], b23y = s_b[j][y2_off + 49u];
+
+                const FLOAT_TYPE s10  = (b10x + b10y) + (b11x + b11y);
+                const FLOAT_TYPE s132 = (b12x + b12y) + (b13x + b13y);
+                const FLOAT_TYPE s20  = (b20x + b20y) + (b21x + b21y);
+                const FLOAT_TYPE s232 = (b22x + b22y) + (b23x + b23y);
+
+                const FLOAT_TYPE sx = fma(b10x, qlo1.x, fma(b10y, qlo1.y, fma(b11x, qlo1.z, b11y * qlo1.w)));
+                const FLOAT_TYPE sy = fma(b12x, qhi1.x, fma(b12y, qhi1.y, fma(b13x, qhi1.z, b13y * qhi1.w)));
+                const FLOAT_TYPE sz = fma(b20x, qlo2.x, fma(b20y, qlo2.y, fma(b21x, qlo2.z, b21y * qlo2.w)));
+                const FLOAT_TYPE sw = fma(b22x, qhi2.x, fma(b22y, qhi2.y, fma(b23x, qhi2.z, b23y * qhi2.w)));
+                const FLOAT_TYPE smin = fma(s10, scale_0_4_l_f.z, fma(s132, scale_0_4_l_f.w, fma(s20, scale8_f.z, s232 * scale8_f.w)));
+                acc0[j] = fma(dm.x, fma(sx, scale_0_4_l_f.x, fma(sy, scale_0_4_l_f.y, fma(sz, scale8_f.x, sw * scale8_f.y))), fma(-dm.y, smin, acc0[j]));
+            }
+            ibi0 += 1u;
+        }
+
+        if (valid1) {
+            const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ibi1].dm);
+            const uint32_t scale0_u32 = data_a_packed16[ibi1].scales[v_im    ];
+            const uint32_t scale4_u32 = data_a_packed16[ibi1].scales[v_im + 2u];
+            const uint32_t scale8_u32 = data_a_packed16[ibi1].scales[v_im + 4u];
+            const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+            const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0u) >> 2;
+            const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3Fu));
+            const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0Fu) | scale_0_4_h));
+
+            const uint32_t qs0_16_u32  = uint32_t(data_a_packed16[ibi1].qs[q_offset / 2u])      | (uint32_t(data_a_packed16[ibi1].qs[q_offset / 2u +  8u]) << 16);
+            const uint32_t qs64_80_u32 = uint32_t(data_a_packed16[ibi1].qs[q_offset / 2u + 32u]) | (uint32_t(data_a_packed16[ibi1].qs[q_offset / 2u + 40u]) << 16);
+            uint32_t qs0_16_u32_lo4  = qs0_16_u32 & 0x0F0F0F0Fu;
+            uint32_t qs0_16_u32_hi4  = (qs0_16_u32 >> 4) & 0x0F0F0F0Fu;
+            uint32_t qs64_80_u32_lo4 = qs64_80_u32 & 0x0F0F0F0Fu;
+            uint32_t qs64_80_u32_hi4 = (qs64_80_u32 >> 4) & 0x0F0F0F0Fu;
+            const uint32_t qh = pack32(u16vec2(data_a_packed16[ibi1].qh[l0 / 2u], data_a_packed16[ibi1].qh[l0 / 2u + 8u]));
+            qs0_16_u32_lo4  += ((qh >> (2u * v_im)) & 0x01010101u) << 4;
+            qs0_16_u32_hi4  += ((qh >> (2u * v_im)) & 0x02020202u) << 3;
+            qs64_80_u32_lo4 += ((qh >> (2u * v_im)) & 0x10101010u);
+            qs64_80_u32_hi4 += ((qh >> (2u * v_im)) & 0x20202020u) >> 1;
+
+            const vec4 qlo1 = vec4(unpack8(qs0_16_u32_lo4));
+            const vec4 qhi1 = vec4(unpack8(qs0_16_u32_hi4));
+            const vec4 qlo2 = vec4(unpack8(qs64_80_u32_lo4));
+            const vec4 qhi2 = vec4(unpack8(qs64_80_u32_hi4));
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const float b10x = s_b[j][y1_off +  0u], b10y = s_b[j][y1_off +  1u];
+                const float b11x = s_b[j][y1_off + 16u], b11y = s_b[j][y1_off + 17u];
+                const float b12x = s_b[j][y1_off + 32u], b12y = s_b[j][y1_off + 33u];
+                const float b13x = s_b[j][y1_off + 48u], b13y = s_b[j][y1_off + 49u];
+                const float b20x = s_b[j][y2_off +  0u], b20y = s_b[j][y2_off +  1u];
+                const float b21x = s_b[j][y2_off + 16u], b21y = s_b[j][y2_off + 17u];
+                const float b22x = s_b[j][y2_off + 32u], b22y = s_b[j][y2_off + 33u];
+                const float b23x = s_b[j][y2_off + 48u], b23y = s_b[j][y2_off + 49u];
+
+                const FLOAT_TYPE s10  = (b10x + b10y) + (b11x + b11y);
+                const FLOAT_TYPE s132 = (b12x + b12y) + (b13x + b13y);
+                const FLOAT_TYPE s20  = (b20x + b20y) + (b21x + b21y);
+                const FLOAT_TYPE s232 = (b22x + b22y) + (b23x + b23y);
+
+                const FLOAT_TYPE sx = fma(b10x, qlo1.x, fma(b10y, qlo1.y, fma(b11x, qlo1.z, b11y * qlo1.w)));
+                const FLOAT_TYPE sy = fma(b12x, qhi1.x, fma(b12y, qhi1.y, fma(b13x, qhi1.z, b13y * qhi1.w)));
+                const FLOAT_TYPE sz = fma(b20x, qlo2.x, fma(b20y, qlo2.y, fma(b21x, qlo2.z, b21y * qlo2.w)));
+                const FLOAT_TYPE sw = fma(b22x, qhi2.x, fma(b22y, qhi2.y, fma(b23x, qhi2.z, b23y * qhi2.w)));
+                const FLOAT_TYPE smin = fma(s10, scale_0_4_l_f.z, fma(s132, scale_0_4_l_f.w, fma(s20, scale8_f.z, s232 * scale8_f.w)));
+                acc1[j] = fma(dm.x, fma(sx, scale_0_4_l_f.x, fma(sy, scale_0_4_l_f.y, fma(sz, scale8_f.x, sw * scale8_f.y))), fma(-dm.y, smin, acc1[j]));
+            }
+            ibi1 += 1u;
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        acc0[j] = subgroupClusteredAdd(acc0[j], 16u);
+        acc1[j] = subgroupClusteredAdd(acc1[j], 16u);
+    }
+
+    if (itid == 0u) {
+        if (valid0) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                APPLY_WEIGHT_SCALE(acc0[j], row0);
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                    acc0[j] += FLOAT_TYPE(data_fuse0[j * p.batch_stride_d + d_offset + row0]);
+                }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                    acc0[j] += FLOAT_TYPE(data_fuse1[j * p.batch_stride_d + d_offset + row0]);
+                }
+                data_d[j * p.batch_stride_d + d_offset + row0] = D_TYPE(acc0[j]);
+            }
+        }
+        if (valid1) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                APPLY_WEIGHT_SCALE(acc1[j], row1);
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                    acc1[j] += FLOAT_TYPE(data_fuse0[j * p.batch_stride_d + d_offset + row1]);
+                }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                    acc1[j] += FLOAT_TYPE(data_fuse1[j * p.batch_stride_d + d_offset + row1]);
+                }
+                data_d[j * p.batch_stride_d + d_offset + row1] = D_TYPE(acc1[j]);
+            }
+        }
+    }
+}

@@ -92,6 +92,9 @@ def main():
         "--host", "127.0.0.1", "--port", str(args.port),
         "-lv", "3",
     ]
+    if args.extra:
+        import shlex
+        cmd += shlex.split(args.extra)
     if args.mtp > 0:
         cmd += [
             "--spec-type", "draft-mtp",
