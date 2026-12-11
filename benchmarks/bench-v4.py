@@ -13,6 +13,7 @@ PROMPTS = {
     "full27k": (CORPUS / "ppl_qwen4.txt").read_text(),
     "long80k": ((CORPUS / "ppl_qwen4.txt").read_text() + "\n\n") * 3,
     "code": (CORPUS / "eval_code.txt").read_text(),
+    "sam": (CORPUS / "eval_code_edit.txt").read_text(),
 }
 
 def read_proc_io(pid):

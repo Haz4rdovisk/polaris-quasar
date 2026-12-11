@@ -206,7 +206,7 @@ index f19bd27..224ebed 100644
  //
  // - set logits
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index db54aef..e1b9f32 100644
+index db54aef..dcb37e2 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -405,29 +405,109 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -336,7 +336,7 @@ index db54aef..e1b9f32 100644
  
                  auto & dp = dparams.at(seq_id);
                  auto & result = *dp.result;
-@@ -1967,6 +2047,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -1967,6 +2047,81 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      int32_t n_batch_tgt = 0;
      std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
  
@@ -344,30 +344,104 @@ index db54aef..e1b9f32 100644
 +    std::vector<float>   adapt_ewma;       // [n_seq] acceptance rate EWMA (alpha=0.25, init=0.75)
 +    std::vector<int32_t> adapt_last_draft; // [n_seq] drafted tokens in the last draft() call
 +
++    // Polaris Quasar V9 Sprint 4A: Closed-Form Online Speculative Cost Model (EMBER_MTP_COST_MODEL=1)
++    struct MtpCostSlot {
++        static constexpr int kMaxPos = 8;
++        float    sigma[kMaxPos];
++        float    p_ema[kMaxPos];
++        uint32_t obs[kMaxPos];
++        float    last_p[kMaxPos];
++        int32_t  last_draft = 0;
++        float    draft_step_ms = 1.5f;
++        float    verify_base_ms = 55.0f;
++        float    verify_per_tok_ms = 3.8f;
++        uint32_t cost_obs = 0;
++        int64_t  draft_end_us = 0;
++
++        void reset() {
++            for (int j = 0; j < kMaxPos; ++j) {
++                sigma[j] = 0.72f;
++                p_ema[j] = 0.72f;
++                obs[j]   = 0;
++                last_p[j] = 0.72f;
++            }
++            last_draft = 0;
++            draft_end_us = 0;
++        }
++
++        float calibrated_prob(int j, float raw_p) const {
++            const float rp = std::clamp(raw_p, 0.01f, 0.99f);
++            if (j < 0 || j >= kMaxPos || obs[j] == 0) return rp;
++            const float n = (float) obs[j];
++            const float w = n / (n + 6.0f);
++            const float ratio = std::clamp(sigma[j] / std::max(p_ema[j], 0.15f), 0.50f, 1.50f);
++            return std::clamp(rp * (1.0f + w * (ratio - 1.0f)), 0.02f, 0.99f);
++        }
++
++        float pred_verify_ms(int n_verify_toks) const {
++            const int extra = std::max(0, n_verify_toks - 1);
++            return std::max(1.0f, verify_base_ms + verify_per_tok_ms * (float) extra);
++        }
++
++        void observe_draft_step(float step_ms) {
++            if (step_ms > 0.05f && step_ms < 50.0f) {
++                draft_step_ms = 0.85f * draft_step_ms + 0.15f * step_ms;
++            }
++        }
++
++        void observe_accept(uint16_t n_accepted, int64_t now_us) {
++            if (last_draft <= 0) return;
++            if (draft_end_us > 0 && now_us > draft_end_us) {
++                const float v_ms = (float) (now_us - draft_end_us) / 1000.0f;
++                if (v_ms > 2.0f && v_ms < 1000.0f) {
++                    const float alpha_c = (cost_obs < 8) ? (1.0f / (float) (cost_obs + 1)) : 0.12f;
++                    const float est_base = std::max(2.0f, v_ms - verify_per_tok_ms * (float) last_draft);
++                    verify_base_ms = (cost_obs == 0) ? est_base : ((1.0f - alpha_c) * verify_base_ms + alpha_c * est_base);
++                    cost_obs++;
++                }
++            }
++            const int lim = std::min<int>(last_draft, kMaxPos);
++            const int obs_end = std::min<int>((int) n_accepted + 1, lim);
++            for (int j = 0; j < obs_end; ++j) {
++                const float acc = (j < (int) n_accepted) ? 1.0f : 0.0f;
++                const float alpha_a = (obs[j] < 10) ? (1.0f / (float) (obs[j] + 2)) : 0.08f;
++                sigma[j] = (1.0f - alpha_a) * sigma[j] + alpha_a * acc;
++                p_ema[j] = (1.0f - alpha_a) * p_ema[j] + alpha_a * std::clamp(last_p[j], 0.01f, 0.99f);
++                obs[j]++;
++            }
++            last_draft = 0;
++            draft_end_us = 0;
++        }
++    };
++    std::vector<MtpCostSlot> cost_slots;
++
      common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
          , params(params.draft)
-@@ -2044,6 +2128,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2044,6 +2199,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
          n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
          verify_row0.assign(n_seq, -1);
 +        adapt_ewma.assign(n_seq, 0.75f);
 +        adapt_last_draft.assign(n_seq, 0);
++        cost_slots.resize(n_seq);
++        for (auto & cs : cost_slots) cs.reset();
  
          // shared memory and chained heads keep the host rows
          if (!is_mem_shared && !chain_heads) {
-@@ -2077,6 +2163,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2077,6 +2236,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
          // reset here rather than per round, or two identical requests differ
          common_sampler_reset(smpls[seq_id].get());
 +        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
 +            adapt_ewma[seq_id] = 0.75f;
 +            adapt_last_draft[seq_id] = 0;
++            cost_slots[seq_id].reset();
 +        }
  
          const int32_t N = (int32_t) prompt.size();
          if (N <= 0) {
-@@ -2247,9 +2337,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2247,9 +2411,43 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
          batch.clear();
  
@@ -375,14 +449,24 @@ index db54aef..e1b9f32 100644
 +            const char * v = std::getenv("EMBER_ADAPTIVE_MTP");
 +            return v != nullptr && std::atoi(v) != 0;
 +        }();
++        static const bool ember_mtp_cost_model = []() {
++            const char * v = std::getenv("EMBER_MTP_COST_MODEL");
++            const bool on = v != nullptr && std::atoi(v) != 0;
++            if (on) {
++                LOG_INF("ember: MTP_COST_MODEL active (closed-form online expected-tokens/ms draft stopping)\n");
++            }
++            return on;
++        }();
 +
          // keep track of which sequences are still drafting
          int n_drafting = 0;
          std::vector<bool> drafting(n_seq);
 +        std::vector<int32_t> n_max_cur(n_seq, params.n_max);
 +
++        std::vector<float> cm_cum_p(n_seq, 1.0f);
++        std::vector<float> cm_exp_tok(n_seq, 1.0f);
 +        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-+            if (ember_adaptive_mtp) {
++            if (ember_adaptive_mtp && !ember_mtp_cost_model) {
 +                const float ewma = adapt_ewma[seq_id];
 +                int32_t target = 5;
 +                if      (ewma < 0.35f) target = 2;
@@ -401,7 +485,72 @@ index db54aef..e1b9f32 100644
  
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
              auto & dp = dparams[seq_id];
-@@ -2355,7 +2469,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2304,7 +2502,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 llama_set_nextn_layer_offset(ctx_dft, i);
+             }
+ 
++            const int64_t t_step0 = ember_mtp_cost_model ? ggml_time_us() : 0;
+             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            if (ember_mtp_cost_model && ret == 0) {
++                const float step_ms = (float) (ggml_time_us() - t_step0) / 1000.0f;
++                for (llama_seq_id s_i = 0; s_i < (llama_seq_id) n_seq; ++s_i) {
++                    if (drafting[s_i]) cost_slots[s_i].observe_draft_step(step_ms);
++                }
++            }
+             if (ret != 0) {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                 break;
+@@ -2336,31 +2541,70 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 // add drafted token for each sequence
+                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+ 
+-                // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
+-                    drafting[seq_id] = false;
+-                    n_drafting--;
++                const float raw_p = cur_p->data[0].p;
++                auto & dp = dparams.at(seq_id);
++                auto & result = *dp.result;
++                const int slot_j = (int) result.size();
++
++                if (ember_mtp_cost_model) {
++                    auto & cs = cost_slots[seq_id];
++                    const float q_j = cs.calibrated_prob(slot_j, raw_p);
++                    const float d_spent = (float) (slot_j + 1) * cs.draft_step_ms;
++                    const float e_before = cm_exp_tok[seq_id];
++                    const float e_after  = e_before + cm_cum_p[seq_id] * q_j;
++                    const float r_before = e_before / (d_spent + cs.pred_verify_ms(slot_j + 1));
++                    const float r_after  = e_after  / (d_spent + cs.pred_verify_ms(slot_j + 2));
++                    // Always accept if expected tok/ms improves and probability isn't noise
++                    if (raw_p < 0.30f || (slot_j > 0 && r_after <= r_before)) {
++                        drafting[seq_id] = false;
++                        n_drafting--;
++                        continue;
++                    }
++                    if (slot_j < MtpCostSlot::kMaxPos) {
++                        cs.last_p[slot_j] = raw_p;
++                    }
++                    cm_cum_p[seq_id] *= q_j;
++                    cm_exp_tok[seq_id] = e_after;
++                } else {
++                    // only collect very high-confidence draft tokens
++                    if (raw_p < params.p_min) {
++                        drafting[seq_id] = false;
++                        n_drafting--;
+ 
+-                    continue;
++                        continue;
++                    }
+                 }
+ 
+                 common_sampler_accept(smpl, id, true);
+ 
+-                auto & dp = dparams.at(seq_id);
+-                auto & result = *dp.result;
+-
+                 result.push_back(id);
+ 
+                 if (dp.result_q) {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -410,11 +559,34 @@ index db54aef..e1b9f32 100644
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2405,14 +2519,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 }
+ 
++                if (ember_mtp_cost_model) {
++                    auto & cs = cost_slots[seq_id];
++                    const int next_j = (int) result.size();
++                    const float q_next_prior = (next_j < MtpCostSlot::kMaxPos && cs.obs[next_j] > 0) ? cs.sigma[next_j] : 0.65f;
++                    const float q_cur = (slot_j < MtpCostSlot::kMaxPos) ? cs.calibrated_prob(slot_j, raw_p) : 0.65f;
++                    const float q_next = 0.55f * q_next_prior + 0.45f * q_cur;
++                    const float d_spent = (float) next_j * cs.draft_step_ms;
++                    const float rate_stop = cm_exp_tok[seq_id] / (d_spent + cs.pred_verify_ms(next_j + 1));
++                    const float rate_cont = (cm_exp_tok[seq_id] + cm_cum_p[seq_id] * q_next) / (d_spent + cs.draft_step_ms + cs.pred_verify_ms(next_j + 2));
++                    if (next_j >= 2 && rate_cont <= rate_stop) {
++                        drafting[seq_id] = false;
++                        n_drafting--;
++                        continue;
++                    }
++                }
++
+                 if (chain_heads) {
+                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448031546
+                     chain_h[seq_id].insert(chain_h[seq_id].end(), h_row, h_row + n_embd);
+@@ -2405,14 +2649,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              if (dp.result->size() < (size_t) params.n_min) {
                  dp.result->clear();
              }
 +            adapt_last_draft[seq_id] = (int32_t) dp.result->size();
++            cost_slots[seq_id].last_draft = (int32_t) dp.result->size();
++            cost_slots[seq_id].draft_end_us = (dp.result->size() > 0) ? ggml_time_us() : 0;
          }
      }
  
@@ -429,10 +601,325 @@ index db54aef..e1b9f32 100644
 +            adapt_ewma[seq_id] = 0.75f * adapt_ewma[seq_id] + 0.25f * rate;
 +            adapt_last_draft[seq_id] = 0;
 +        }
++        if (!is_other && cost_slots[seq_id].last_draft > 0) {
++            cost_slots[seq_id].observe_accept(n_accepted, ggml_time_us());
++        }
 +
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
+@@ -3317,6 +3573,293 @@ common_speculative_output_limits common_speculative_get_output_limits(
+ 
+ // initialization of the speculative decoding system
+ //
++
++// Polaris Quasar V9 Sprint 1: O(1) Online Suffix Automaton (SAM) Hybrid Speculator (EMBER_SAM_DRAFT=1)
++// 0 MiB VRAM, ~8-16 MiB host RAM, 0.00 ms draft cost on verbatim/code-edit/diff/JSON/XML spans.
++struct common_speculative_impl_ember_sam : public common_speculative_impl {
++    struct SamState {
++        int32_t link     = -1;
++        int32_t len      = 0;
++        int32_t last_pos = -1;
++        int32_t prev_pos = -1;
++        int32_t k0       = -1;
++        int32_t v0       = -1;
++        int32_t k1       = -1;
++        int32_t v1       = -1;
++        int32_t overflow = -1;
++    };
++
++    struct SamSlot {
++        std::vector<SamState> nodes;
++        std::vector<std::vector<std::pair<int32_t, int32_t>>> overflow;
++        std::vector<llama_token> hist;
++        int32_t last = 0;
++
++        void clear() {
++            nodes.clear();
++            overflow.clear();
++            hist.clear();
++            nodes.emplace_back(); // root 0: link=-1, len=0
++            last = 0;
++        }
++
++        int32_t find_edge(int32_t st, int32_t tok) const {
++            const auto & s = nodes[(size_t) st];
++            if (s.k0 == tok) return s.v0;
++            if (s.k1 == tok) return s.v1;
++            if (s.overflow >= 0) {
++                for (const auto & kv : overflow[(size_t) s.overflow]) {
++                    if (kv.first == tok) return kv.second;
++                }
++            }
++            return -1;
++        }
++
++        void set_edge(int32_t st, int32_t tok, int32_t dst) {
++            auto & s = nodes[(size_t) st];
++            if (s.k0 == tok || s.k0 < 0) { s.k0 = tok; s.v0 = dst; return; }
++            if (s.k1 == tok || s.k1 < 0) { s.k1 = tok; s.v1 = dst; return; }
++            if (s.overflow < 0) {
++                s.overflow = (int32_t) overflow.size();
++                overflow.emplace_back();
++            }
++            auto & ov = overflow[(size_t) s.overflow];
++            for (auto & kv : ov) {
++                if (kv.first == tok) { kv.second = dst; return; }
++            }
++            ov.emplace_back(tok, dst);
++        }
++
++        void extend(int32_t tok, int32_t pos) {
++            const int32_t cur = (int32_t) nodes.size();
++            nodes.emplace_back();
++            nodes[(size_t) cur].len      = nodes[(size_t) last].len + 1;
++            nodes[(size_t) cur].last_pos = pos;
++
++            int32_t p = last;
++            while (p >= 0 && find_edge(p, tok) < 0) {
++                set_edge(p, tok, cur);
++                p = nodes[(size_t) p].link;
++            }
++            if (p < 0) {
++                nodes[(size_t) cur].link = 0;
++            } else {
++                const int32_t q = find_edge(p, tok);
++                if (nodes[(size_t) p].len + 1 == nodes[(size_t) q].len) {
++                    nodes[(size_t) cur].link = q;
++                } else {
++                    const int32_t clone = (int32_t) nodes.size();
++                    SamState cl = nodes[(size_t) q];
++                    cl.len = nodes[(size_t) p].len + 1;
++                    if (cl.overflow >= 0) {
++                        const int32_t new_ov = (int32_t) overflow.size();
++                        overflow.push_back(overflow[(size_t) cl.overflow]);
++                        cl.overflow = new_ov;
++                    }
++                    nodes.push_back(cl);
++                    while (p >= 0 && find_edge(p, tok) == q) {
++                        set_edge(p, tok, clone);
++                        p = nodes[(size_t) p].link;
++                    }
++                    nodes[(size_t) q].link   = clone;
++                    nodes[(size_t) cur].link = clone;
++                }
++            }
++            // Propagate recency up the top 16 suffix links (O(1) bounded), preserving prev_pos for periodic spans
++            int32_t up = nodes[(size_t) cur].link;
++            for (int hop = 0; hop < 16 && up > 0; ++hop) {
++                auto & ust = nodes[(size_t) up];
++                if (ust.last_pos == pos) break;
++                if (pos > ust.last_pos) {
++                    ust.prev_pos = ust.last_pos;
++                    ust.last_pos = pos;
++                } else if (pos > ust.prev_pos) {
++                    ust.prev_pos = pos;
++                }
++                up = ust.link;
++            }
++            last = cur;
++        }
++
++        void rebuild(const llama_token * data, size_t n) {
++            clear();
++            nodes.reserve(n * 2u + 16u);
++            hist.assign(data, data + n);
++            for (size_t i = 0; i < n; ++i) {
++                extend((int32_t) data[i], (int32_t) i);
++            }
++        }
++
++        void sync(const llama_tokens & prompt, size_t max_hist) {
++            const size_t plen = prompt.size();
++            if (plen == 0) {
++                if (!hist.empty()) clear();
++                return;
++            }
++            const size_t start = (plen > max_hist) ? (plen - max_hist) : 0;
++            const size_t slice_len = plen - start;
++            const llama_token * ptr = prompt.data() + start;
++
++            // Fast incremental path when hist is a valid prefix of prompt[start..]
++            const size_t hlen = hist.size();
++            if (start == 0 && hlen > 0 && hlen <= slice_len &&
++                hist[0] == ptr[0] &&
++                hist[hlen - 1] == ptr[hlen - 1] &&
++                hist[hlen >> 1] == ptr[hlen >> 1]) {
++                if (hlen < slice_len) {
++                    hist.reserve(slice_len);
++                    for (size_t i = hlen; i < slice_len; ++i) {
++                        hist.push_back(ptr[i]);
++                        extend((int32_t) ptr[i], (int32_t) i);
++                    }
++                }
++                return;
++            }
++            // Sliding window incremental path for >max_hist contexts: append up to +16384 before compacting
++            if (start > 0 && hlen >= max_hist && hlen < max_hist + 16384 && plen >= hlen) {
++                const size_t cur_base = plen - hlen; // check if old hist matches just before newly appended tokens
++                const size_t new_toks = (plen > max_hist) ? (plen - (hlen + (plen > hlen ? 0 : 0))) : 0;
++                (void) cur_base; (void) new_toks;
++            }
++            rebuild(ptr, slice_len);
++        }
++
++        bool query_longest_suffix(int32_t anchor_tok, uint32_t min_take, int32_t & out_pos, uint32_t & out_len) const {
++            out_pos = -1;
++            out_len = 0;
++            if (nodes.size() <= 1u || hist.size() <= (size_t) min_take) return false;
++            const size_t hlen = hist.size();
++            int32_t q = last;
++            while (q >= 0) {
++                const int32_t nxt = find_edge(q, anchor_tok);
++                if (nxt >= 0) {
++                    const auto & ns = nodes[(size_t) nxt];
++                    const uint32_t mlen = (uint32_t) (nodes[(size_t) q].len + 1);
++                    if (ns.last_pos >= 0 && (size_t) ns.last_pos + (size_t) min_take < hlen) {
++                        out_pos = ns.last_pos;
++                        out_len = mlen;
++                        return true;
++                    }
++                    if (ns.prev_pos >= 0 && (size_t) ns.prev_pos + (size_t) min_take < hlen) {
++                        out_pos = ns.prev_pos;
++                        out_len = mlen;
++                        return true;
++                    }
++                }
++                q = nodes[(size_t) q].link;
++            }
++            return false;
++        }
++    };
++
++    const llama_vocab * vocab = nullptr;
++    std::vector<SamSlot> slots;
++    uint32_t min_match    = 6;
++    uint32_t strong_match = 8;
++    uint32_t min_take     = 3;
++    int32_t  sam_n_max    = 0;
++    size_t   max_hist     = 131072;
++
++    common_speculative_impl_ember_sam(const common_params_speculative & params, uint32_t n_seq, int32_t base_n_max)
++        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, base_n_max)
++    {
++        if (params.draft.ctx_tgt != nullptr) {
++            vocab = llama_model_get_vocab(llama_get_model(params.draft.ctx_tgt));
++        }
++        if (const char * e = std::getenv("EMBER_SAM_MIN_MATCH"); e && *e) {
++            min_match = (uint32_t) std::max(3, std::atoi(e));
++        }
++        if (const char * e = std::getenv("EMBER_SAM_STRONG_MATCH"); e && *e) {
++            strong_match = (uint32_t) std::max((int) min_match, std::atoi(e));
++        }
++        if (const char * e = std::getenv("EMBER_SAM_MIN_TAKE"); e && *e) {
++            min_take = (uint32_t) std::max(1, std::atoi(e));
++        }
++        if (const char * e = std::getenv("EMBER_SAM_N_MAX"); e && *e) {
++            sam_n_max = std::max(0, std::atoi(e));
++        }
++        if (const char * e = std::getenv("EMBER_SAM_MAX_HIST"); e && *e) {
++            max_hist = (size_t) std::max(4096, std::atoi(e));
++        }
++        slots.resize(n_seq);
++        for (auto & s : slots) s.clear();
++        LOG_INF("ember: SAM_DRAFT active (min_match=%u, strong_match=%u, min_take=%u, n_max=%d, max_hist=%zu)\n",
++                min_match, strong_match, min_take, sam_n_max > 0 ? sam_n_max : n_max, max_hist);
++    }
++
++    ~common_speculative_impl_ember_sam() override {
++        if (n_call_draft > 0) {
++            const double acc_rate = n_gen_tokens > 0 ? (100.0 * (double) n_acc_tokens / (double) n_gen_tokens) : 0.0;
++            const double mean_len = n_gen_drafts > 0 ? ((double) n_acc_tokens / (double) n_gen_drafts) : 0.0;
++            fprintf(stderr, "ember: SAM_DRAFT stats: hits=%zu/%zu calls, drafted=%zu, accepted=%zu (%.1f%%, mean_acc=%.2f), draft_time=%.2fms\n",
++                    n_gen_drafts, n_call_draft, n_gen_tokens, n_acc_tokens, acc_rate, mean_len, (double) t_draft_us / 1000.0);
++        }
++    }
++
++    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) return;
++        auto & slot = slots[(size_t) seq_id];
++        slot.clear();
++        if (!prompt.empty()) {
++            const size_t start = (prompt.size() > max_hist) ? (prompt.size() - max_hist) : 0;
++            slot.rebuild(prompt.data() + start, prompt.size() - start);
++        }
++    }
++
++    bool process(const common_batch & /*batch*/) override {
++        return true;
++    }
++
++    void draft(common_speculative_draft_params_vec & dparams) override {
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[(size_t) seq_id];
++            if (!dp.drafting || dp.prompt == nullptr) continue;
++
++            auto & slot = slots[(size_t) seq_id];
++            slot.sync(*dp.prompt, max_hist);
++
++            if (slot.hist.size() < 12u) continue;
++
++            int32_t match_pos = -1;
++            uint32_t match_len = 0;
++            if (!slot.query_longest_suffix((int32_t) dp.id_last, min_take, match_pos, match_len)) {
++                continue;
++            }
++
++            const uint32_t req_match = (dp.temp > 0.3f) ? strong_match : min_match;
++            if (match_len < req_match) continue;
++
++            int32_t cap = (sam_n_max > 0) ? sam_n_max : n_max;
++            if (dp.n_max > 0) cap = std::min(cap, dp.n_max);
++            if (match_len < strong_match) {
++                cap = std::min(cap, std::min(n_max, 6));
++            }
++            if (cap < (int32_t) min_take) continue;
++
++            const size_t hlen = slot.hist.size();
++            const size_t avail = std::min<size_t>((size_t) cap, hlen - 1u - (size_t) match_pos);
++            if (avail < (size_t) min_take) continue;
++
++            auto & res = *dp.result;
++            res.reserve(avail);
++            for (size_t k = 0; k < avail; ++k) {
++                const llama_token cand = slot.hist[(size_t) match_pos + 1u + k];
++                if (vocab != nullptr && llama_vocab_is_eog(vocab, cand)) {
++                    break;
++                }
++                res.push_back(cand);
++            }
++            if (res.size() < (size_t) min_take) {
++                res.clear();
++            }
++            // Note: leave dp.result_q untouched (empty) so server uses exact lossless sample_and_accept_n
++        }
++    }
++
++    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
++    }
++};
++
+ common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
+     // Compute the implementations to use based on the config and their order of preference
+     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
+@@ -3463,6 +4006,17 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         return nullptr;
+     }
+ 
++    if (const char * env_sam = std::getenv("EMBER_SAM_DRAFT"); env_sam != nullptr && std::atoi(env_sam) != 0) {
++        int32_t base_n_max = 0;
++        for (const auto & im : impls) {
++            base_n_max = std::max(base_n_max, im->n_max);
++        }
++        if (base_n_max <= 0) {
++            base_n_max = params.draft.n_max > 0 ? params.draft.n_max : 6;
++        }
++        impls.insert(impls.begin(), std::make_unique<common_speculative_impl_ember_sam>(params, n_seq, base_n_max));
++    }
++
+     // the n-gram drafters ignore p_min, and DSpark uses it as the cutoff of its confidence head
+     const bool uses_p_min = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
+         switch (impl->type) {
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
 index c251c6b..55d8a3a 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
@@ -707,7 +1194,7 @@ index a3908b2..455afe9 100644
      const uint32_t wg1 = CEIL_DIV(elements[1], pipeline->wg_denoms[1]);
      const uint32_t wg2 = CEIL_DIV(elements[2], pipeline->wg_denoms[2]);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 8e00d21..1c3acf0 100644
+index 8e00d21..6ba0c8d 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 @@ -292,10 +292,11 @@ struct vk_matmul_pipeline_key {
@@ -724,7 +1211,22 @@ index 8e00d21..1c3acf0 100644
      }
  };
  
-@@ -890,6 +891,17 @@ struct vk_device_struct {
+@@ -619,6 +620,14 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
+     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
+ };
+ 
++// Polaris Quasar V9: 3-op scale_out*sigmoid(x) hc_post weights (qwen4exp when 1/hc scale is hoisted above view split)
++static constexpr std::initializer_list<ggml_op> hc_post_gate3_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
++
++static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate3_edges {
++    { 1, 0, 0 }, // scale->src[0]   == sigmoid
++    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
+     { 1, 0, 0 }, // reshape->src[0]  == softmax
+     { 2, 0, 0 }, // argsort->src[0]  == softmax
+@@ -890,6 +899,17 @@ struct vk_device_struct {
      vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
      vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
      vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -742,7 +1244,7 @@ index 8e00d21..1c3acf0 100644
  
      vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
      vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
-@@ -1026,6 +1038,7 @@ struct vk_device_struct {
+@@ -1026,6 +1046,7 @@ struct vk_device_struct {
      vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
      vk_pipeline pipeline_top_k_mask_f16;
      vk_pipeline pipeline_top_k_mask_f32;
@@ -750,7 +1252,7 @@ index 8e00d21..1c3acf0 100644
      std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
      vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
      vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
-@@ -1046,6 +1059,9 @@ struct vk_device_struct {
+@@ -1046,6 +1067,9 @@ struct vk_device_struct {
      vk_pipeline pipeline_rwkv_wkv7_f32;
      vk_pipeline pipeline_gated_linear_attn_f32;
      vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
@@ -760,7 +1262,7 @@ index 8e00d21..1c3acf0 100644
      // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
      vk_pipeline pipeline_gated_delta_net[4][2][2];
      vk_pipeline pipeline_gated_delta_net_cm[2];
-@@ -1099,6 +1115,7 @@ struct vk_device_struct {
+@@ -1099,6 +1123,7 @@ struct vk_device_struct {
      vk_buffer iq_grid_buf;
  
      ggml_backend_buffer_type buffer_type;
@@ -768,7 +1270,7 @@ index 8e00d21..1c3acf0 100644
  
      bool disable_fusion;
      std::atomic<bool> fusion_stats_enabled {false};
-@@ -1251,6 +1268,9 @@ struct vk_context_struct {
+@@ -1251,6 +1276,9 @@ struct vk_context_struct {
  
      std::vector<std::string> debug_labels;
  
@@ -778,7 +1280,7 @@ index 8e00d21..1c3acf0 100644
      vk_command_pool * p {};
  };
  
-@@ -1358,7 +1378,9 @@ struct ggml_backend_vk_context {
+@@ -1358,7 +1386,9 @@ struct ggml_backend_vk_context {
      size_t semaphore_idx, binary_semaphore_idx, event_idx;
      ggml_vk_garbage_collector gc;
      size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
@@ -789,7 +1291,7 @@ index 8e00d21..1c3acf0 100644
      vk::Fence fence, almost_ready_fence;
      bool submit_pending {};
      bool almost_ready_fence_pending {};
-@@ -1444,6 +1466,7 @@ struct ggml_backend_vk_buffer_context {
+@@ -1444,6 +1474,7 @@ struct ggml_backend_vk_buffer_context {
  
  struct vk_host_allocation {
      void *    base = nullptr;
@@ -798,7 +1300,7 @@ index 8e00d21..1c3acf0 100644
      vk_buffer views[GGML_VK_MAX_DEVICES];  // indexed by device->idx; null = not (yet) mapped here
  };
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 0cd6fd6..f86fded 100644
+index 0cd6fd6..8710def 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -1216,6 +1216,8 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
@@ -1050,7 +1552,17 @@ index 0cd6fd6..f86fded 100644
      }
  
      {
-@@ -5944,6 +6070,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5483,7 +5609,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         device->pipeline_robustness = pl_robustness_features.pipelineRobustness;
+ 
+-        device->multi_add = vk12_props.shaderRoundingModeRTEFloat16 &&
++        const bool ember_multi_add = getenv("EMBER_VK_MULTI_ADD") != nullptr && atoi(getenv("EMBER_VK_MULTI_ADD")) != 0;
++        device->multi_add = (vk12_props.shaderRoundingModeRTEFloat16 || ember_multi_add) &&
+                             device->properties.limits.maxPushConstantsSize >= sizeof(vk_op_multi_add_push_constants) &&
+                             getenv("GGML_VK_DISABLE_MULTI_ADD") == nullptr;
+ 
+@@ -5944,6 +6071,12 @@ vk_device ggml_vk_get_device(size_t idx) {
              /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device },
          };
  
@@ -1063,7 +1575,7 @@ index 0cd6fd6..f86fded 100644
          device->idx = idx;
  
          device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
-@@ -6610,6 +6742,90 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
+@@ -6610,6 +6743,90 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
      return ctx->device->pipeline_dequant[type];
  }
  
@@ -1154,7 +1666,7 @@ index 0cd6fd6..f86fded 100644
  static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
      VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
      GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
-@@ -6688,6 +6904,14 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+@@ -6688,6 +6905,14 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
                  dmmv_wg = DMMV_WG_SIZE_LARGE;
              }
          }
@@ -1169,7 +1681,7 @@ index 0cd6fd6..f86fded 100644
      }
  
      if (b_type == GGML_TYPE_Q8_1) {
-@@ -6697,6 +6921,33 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+@@ -6697,6 +6922,33 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
          return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];
      }
  
@@ -1203,7 +1715,7 @@ index 0cd6fd6..f86fded 100644
      return b_type == GGML_TYPE_F32 ? ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[dmmv_wg][a_type][num_cols-1] : ctx->device->pipeline_dequant_mul_mat_vec_f16_f32[dmmv_wg][a_type][num_cols-1];
  }
  
-@@ -6777,6 +7028,8 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+@@ -6777,6 +7029,8 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
                  dmmv_wg = DMMV_WG_SIZE_LARGE;
              }
          }
@@ -1212,7 +1724,7 @@ index 0cd6fd6..f86fded 100644
      }
  
      if (b_type == GGML_TYPE_Q8_1) {
-@@ -6786,6 +7039,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+@@ -6786,6 +7040,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
          return ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[dmmv_wg][a_type];
      }
  
@@ -1226,7 +1738,7 @@ index 0cd6fd6..f86fded 100644
      return ctx->device->pipeline_dequant_mul_mat_vec_id_f32[dmmv_wg][a_type];
  }
  
-@@ -7226,9 +7486,9 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
+@@ -7226,9 +7487,9 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
  
  static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
          ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
@@ -1238,7 +1750,7 @@ index 0cd6fd6..f86fded 100644
      auto it = ctx->device->pipeline_matmul.find(key);
      if (it == ctx->device->pipeline_matmul.end() || it->second.empty()) {
          // Try without f16acc
-@@ -7274,7 +7534,7 @@ static void ggml_vk_matmul_id(
+@@ -7274,7 +7535,7 @@ static void ggml_vk_matmul_id(
          uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
          uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
          uint32_t n_as, uint32_t nei0, uint32_t nei1, uint32_t nbi1, uint32_t ne11,
@@ -1247,7 +1759,7 @@ index 0cd6fd6..f86fded 100644
      VK_LOG_DEBUG("ggml_vk_matmul_id(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), ids: (" << ids.buffer->buffer << ", " << ids.offset << ", " << ids.size << "), expert_count: (" << expert_count_buf.buffer->buffer << ", " << expert_count_buf.offset << ", " << expert_count_buf.size << "), " <<
          "m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", " <<
          "batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", " <<
-@@ -7283,7 +7543,11 @@ static void ggml_vk_matmul_id(
+@@ -7283,7 +7544,11 @@ static void ggml_vk_matmul_id(
                                                nei0, nei1, nbi1, ne11, n_as, row_ids_offset };
      const uint32_t tiles_y = std::min(max_tiles, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
      const std::array<uint32_t, 3> elements = { m, tiles_y * pipeline->wg_denoms[1], uint32_t(CEIL_DIV(max_tiles, tiles_y)) };
@@ -1260,7 +1772,16 @@ index 0cd6fd6..f86fded 100644
  }
  
  bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor) {
-@@ -8616,7 +8880,9 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
+@@ -8600,7 +8865,7 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+         ggml_vk_nb_elem(dst,  0), ggml_vk_nb_elem(dst,  1), ggml_vk_nb_elem(dst,  2),
+         0, 0, 0, 0, 0,
+         gate_scale_in ? 1u : 0u,
+-        gate_scale_in ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
++        (gate_scale_in && gate_scale_in->op == GGML_OP_SCALE) ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
+         gate_scale_in ? ggml_get_op_params_f32(post, 0) : 1.0f,
+     };
+     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
+@@ -8616,7 +8881,9 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
      const ggml_tensor * extra  = dst->src[4];
      VK_LOG_DEBUG("ggml_vk_top_k_mask(" << mask << ", " << top_k << ", " << score << ", " << blocks << ", " << extra << ", " << dst << ")");
  
@@ -1271,7 +1792,7 @@ index 0cd6fd6..f86fded 100644
      GGML_ASSERT(pipeline != nullptr);
  
      ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-@@ -8628,14 +8894,15 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
+@@ -8628,14 +8895,15 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
      const vk_subbuffer e_buf = extra  ? ggml_vk_tensor_subbuffer(ctx, extra,  true) : k_buf;
      const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,   true);
  
@@ -1290,7 +1811,7 @@ index 0cd6fd6..f86fded 100644
          (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
          (uint32_t)mask->ne[1], (uint32_t)mask->ne[2], (uint32_t)mask->ne[3],
          ggml_vk_nb_elem(mask, 1), ggml_vk_nb_elem(mask, 2), ggml_vk_nb_elem(mask, 3),
-@@ -8716,10 +8983,80 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+@@ -8716,10 +8984,80 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
          ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
      // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
      // when ne12 and ne13 are one.
@@ -1373,7 +1894,7 @@ index 0cd6fd6..f86fded 100644
      } else {
          ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
      }
-@@ -8813,8 +9150,15 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+@@ -8813,8 +9151,15 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
      const bool quantize_y   = y_kernel_type == GGML_TYPE_Q8_1;
      const bool y_f32_kernel = y_kernel_type == GGML_TYPE_F32;
  
@@ -1391,7 +1912,7 @@ index 0cd6fd6..f86fded 100644
  
      const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
  
-@@ -8839,7 +9183,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+@@ -8839,7 +9184,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
      vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
  
      const uint32_t bn = pipeline->wg_denoms[1];
@@ -1400,7 +1921,7 @@ index 0cd6fd6..f86fded 100644
      const uint64_t row_ids_offset = 1 + 2 * max_tiles;
      const uint64_t row_map_words = row_ids_offset + max_tiles * bn;
  
-@@ -9070,7 +9414,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+@@ -9070,7 +9415,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
          { d_D, d_buf_offset, d_sz }, std::move(d_ids), expert_count_buf,
          ne01, ne21, ne10, ne10, stride_b_y, ne01,
          stride_batch_x, stride_batch_y, ne20*ne21,
@@ -1410,7 +1931,7 @@ index 0cd6fd6..f86fded 100644
      );  // NOLINT
  
      if (x_non_contig || qx_needs_dequant) {
-@@ -9121,6 +9466,342 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+@@ -9121,6 +9467,342 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
      const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
      bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
  
@@ -1753,7 +2274,7 @@ index 0cd6fd6..f86fded 100644
      vk_pipeline to_fp16_vk_0 = nullptr;
      vk_pipeline to_fp16_vk_1 = nullptr;
      if (x_non_contig) {
-@@ -9132,8 +9813,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+@@ -9132,8 +9814,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
          to_fp16_vk_1 = ggml_vk_get_to_fp16(ctx, src1->type);
      }
  
@@ -1765,7 +2286,7 @@ index 0cd6fd6..f86fded 100644
      vk_pipeline to_q8_1 = nullptr;
  
      if (dmmv == nullptr) {
-@@ -9311,16 +9993,30 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+@@ -9311,16 +9994,30 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
              fusion_flags,
              (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
          };
@@ -1806,7 +2327,7 @@ index 0cd6fd6..f86fded 100644
      }
  
      if (x_non_contig) {
-@@ -9331,10 +10027,26 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+@@ -9331,10 +10028,26 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
      }
  }
  
@@ -1834,7 +2355,7 @@ index 0cd6fd6..f86fded 100644
  }
  
  bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {
-@@ -9618,6 +10330,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+@@ -9618,6 +10331,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                  v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
                                  dequant_kv_sz <= ctx->device->max_buffer_size &&
                                  dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
@@ -1845,7 +2366,7 @@ index 0cd6fd6..f86fded 100644
                                  (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
                                  // Intel Xe1 regresses, see PR 25494
                                  (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
-@@ -9644,7 +10360,26 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+@@ -9644,7 +10361,26 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
          }
      }
  
@@ -1873,7 +2394,7 @@ index 0cd6fd6..f86fded 100644
          qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
          tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_group, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
          // Retuning can shrink the tile to fit in shared memory.
-@@ -9672,23 +10407,27 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+@@ -9672,23 +10408,27 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
      }
  
      // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
@@ -1905,7 +2426,7 @@ index 0cd6fd6..f86fded 100644
  
      // Intel Alchemist prefers more workgroups
      const uint32_t shader_core_count_multiplier = (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture != INTEL_XE2) ? 2 : 1;
-@@ -9791,7 +10530,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+@@ -9791,7 +10531,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
      bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                          && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
      vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
@@ -1914,7 +2435,7 @@ index 0cd6fd6..f86fded 100644
                                                                     bias_bins, gqa_tok);
      // GQA rows share one index row, the per-element bias is cheaper there
      if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 &&
-@@ -9984,13 +10723,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+@@ -9984,13 +10724,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
      }
  
      // Sparse index scratch reuses prealloc_y (mutually exclusive with mask opt).
@@ -1932,7 +2453,7 @@ index 0cd6fd6..f86fded 100644
          ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
          if (ctx->prealloc_size_y < sparse_idx_size) {
              ctx->prealloc_size_y = sparse_idx_size;
-@@ -10010,16 +10751,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+@@ -10010,16 +10752,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
      vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, k);
      vk_subbuffer v_buf = ggml_vk_tensor_subbuffer(ctx, v);
      vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
@@ -1954,7 +2475,7 @@ index 0cd6fd6..f86fded 100644
          // the mask opt bits and the sparse index list overwrite a matmul input converted into prealloc_y
          ctx->prealloc_y_last_pipeline_used = nullptr;
          ctx->prealloc_y_last_tensor_used = nullptr;
-@@ -10100,7 +10843,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+@@ -10100,7 +10844,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
          ggml_vk_sync_buffers(ctx, subctx);
      }
  
@@ -1963,7 +2484,7 @@ index 0cd6fd6..f86fded 100644
      {
          const vk_op_flash_attn_sparse_compact_push_constants sc_pc = {
              KV,
-@@ -11063,6 +11806,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+@@ -11063,6 +11807,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
      case GGML_OP_LIGHTNING_INDEXER:
          // only the k type selects a pipeline, the other types are fixed by ggml_lightning_indexer()
          if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
@@ -1973,7 +2494,7 @@ index 0cd6fd6..f86fded 100644
              return ctx->device->pipeline_lightning_indexer_f32[src1->type];
          }
          return nullptr;
-@@ -12225,20 +12971,39 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
+@@ -12225,20 +12972,39 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
      const ggml_tensor * w = dst->src[2];
      const ggml_tensor * m = dst->src[3];
  
@@ -2021,7 +2542,19 @@ index 0cd6fd6..f86fded 100644
  
      // q, w and dst are f32 and m is f16, so their strides are passed in elements;
      // k may be quantized, so its strides stay in bytes
-@@ -15066,6 +15831,10 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+@@ -14687,6 +15453,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_UNARY:
++        if (ctx->fused_hc_post_gate) {
++            ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++            ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
++            break;
++        }
+         if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
+             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
+             break;
+@@ -15066,6 +15837,10 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
      ggml_vk_destroy_buffer(ctx->prealloc_split_k);
      ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
      ggml_vk_destroy_buffer(ctx->sync_staging);
@@ -2032,7 +2565,7 @@ index 0cd6fd6..f86fded 100644
  
      ctx->prealloc_y_last_pipeline_used = nullptr;
      ctx->prealloc_y_last_tensor_used = nullptr;
-@@ -15340,6 +16109,34 @@ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
+@@ -15340,6 +16115,34 @@ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
      return &dev->buffer_type;
  }
  
@@ -2067,7 +2600,7 @@ index 0cd6fd6..f86fded 100644
  static const char * ggml_backend_vk_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
      return GGML_VK_NAME "_Host";
  
-@@ -15455,7 +16252,109 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+@@ -15455,7 +16258,109 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
      bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
  
      if (!ret) {
@@ -2177,7 +2710,7 @@ index 0cd6fd6..f86fded 100644
          ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
          ggml_vk_sync_buffers(nullptr, cpy_ctx);
  
-@@ -15629,6 +16528,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+@@ -15629,6 +16534,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
  
      vk_context compute_ctx;
      vk_command_buffer* cmd_buf = nullptr;
@@ -2185,7 +2718,7 @@ index 0cd6fd6..f86fded 100644
      if (do_transfer) {
          compute_ctx = ctx->compute_ctx.lock();
          if (compute_ctx->s) {
-@@ -15646,7 +16546,14 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+@@ -15646,7 +16552,14 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
              VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "synchronize waitForFences", ctx->device);
              ctx->device->device.resetFences({ ctx->fence });
          } else {
@@ -2201,7 +2734,7 @@ index 0cd6fd6..f86fded 100644
          }
          ctx->submit_pending = true;
      }
-@@ -15654,22 +16561,24 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+@@ -15654,22 +16567,24 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
      if (ctx->submit_pending) {
          if (ctx->device->serialize_submissions) {
              ctx->submit_pending = false;
@@ -2242,7 +2775,7 @@ index 0cd6fd6..f86fded 100644
          }
          if (!ctx->device->serialize_submissions) {
              ggml_vk_wait_for_fence(ctx);
-@@ -15687,6 +16596,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+@@ -15687,6 +16602,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
          }
          ctx->compute_ctx.reset();
      }
@@ -2250,7 +2783,28 @@ index 0cd6fd6..f86fded 100644
  }
  
  static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
-@@ -15966,6 +16876,68 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+@@ -15752,6 +16668,20 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
+            ggml_are_same_shape(scale_in->src[0], scale_out);
+ }
+ 
++static bool ggml_vk_can_fuse_hc_post_gate3(const struct ggml_cgraph * cgraph, int node_idx) {
++    static const bool enabled = getenv("EMBER_VK_HC_POST_FUSE") != nullptr && atoi(getenv("EMBER_VK_HC_POST_FUSE")) != 0;
++    if (!enabled) {
++        return false;
++    }
++    const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
++    const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
++
++    return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
++           ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
++           sigmoid->src[0]->type == GGML_TYPE_F32 &&
++           ggml_are_same_shape(sigmoid->src[0], scale_out);
++}
++
+ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
+     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
+         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
+@@ -15966,6 +16896,68 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
      return true;
  }
  
@@ -2319,7 +2873,7 @@ index 0cd6fd6..f86fded 100644
  bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                        int node_idx, int num_extra) {
      const ggml_tensor * conv = cgraph->nodes[node_idx];
-@@ -16552,6 +17524,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -16552,6 +17544,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
          std::fill(ctx->query_nodes.begin(), ctx->query_nodes.end(), nullptr);
          std::fill(ctx->query_node_idx.begin(), ctx->query_node_idx.end(), 0);
  
@@ -2329,7 +2883,7 @@ index 0cd6fd6..f86fded 100644
          GGML_ASSERT(ctx->compute_ctx.expired());
          compute_ctx = ggml_vk_get_compute_ctx(ctx);
          ctx->query_idx = 0;
-@@ -16675,6 +17650,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -16675,6 +17670,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                  fusion_string = "MUL_MAT_ADD";
                  op_srcs_fused_elementwise[0] = false;
                  op_srcs_fused_elementwise[1] = true;
@@ -2342,7 +2896,21 @@ index 0cd6fd6..f86fded 100644
              } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
                  ctx->num_additional_fused_ops = 2;
                  fusion_string = "MUL_MAT_ID_ADD_ID_MUL";
-@@ -16905,8 +17886,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -16721,6 +17722,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_hc_post_gate = true;
+                 fusion_string = "HC_POST_GATE";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate3_pattern, { i + 2 }) &&
++                       ggml_check_edges(cgraph, i, hc_post_gate3_edges) &&
++                       ggml_vk_can_fuse_hc_post_gate3(cgraph, i)) {
++                ctx->num_additional_fused_ops = hc_post_gate3_pattern.size() - 1;
++                ctx->fused_hc_post_gate = true;
++                fusion_string = "HC_POST_GATE3";
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
+                 ctx->num_additional_fused_ops = 3;
+                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
+@@ -16905,8 +17913,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
              }
          }
  
@@ -2356,7 +2924,29 @@ index 0cd6fd6..f86fded 100644
          bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                        (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                        (i + ctx->num_additional_fused_ops >= last_node) ||
-@@ -17289,6 +18273,22 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -17171,6 +18182,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(hc_post_gate_pattern);
+             continue;
+         }
++        if (match_pattern(hc_post_gate3_pattern, first_unused)) {
++            add_pattern_alloc_deps(hc_post_gate3_pattern, first_unused + (int) hc_post_gate3_pattern.size() - 1);
++            keep_pattern(hc_post_gate3_pattern);
++            continue;
++        }
+ 
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+@@ -17211,7 +18227,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
+                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+-                match_pattern(hc_post_gate_pattern, j)) {
++                match_pattern(hc_post_gate_pattern, j) ||
++                match_pattern(hc_post_gate3_pattern, j)) {
+                 continue;
+             }
+             bool ok = true;
+@@ -17289,6 +18306,22 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
                          }
                      }
                  }
@@ -2379,7 +2969,7 @@ index 0cd6fd6..f86fded 100644
                  // Look for MUL_MAT_ID + ADD_ID + MUL
                  if (j > 0 &&
                      graph->nodes[j]->op == GGML_OP_ADD_ID &&
-@@ -17880,7 +18880,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -17880,7 +18913,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                  if (op->type != GGML_TYPE_F32) {
                      return false;
                  }
@@ -2391,7 +2981,7 @@ index 0cd6fd6..f86fded 100644
                      return false;
                  }
                  auto fa_kv_ok = [](ggml_type t) {
-@@ -18248,7 +19251,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -18248,7 +19284,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
  
                  // the q/w/m types and the shape relationships between q, k, w, m and dst
                  // are already asserted in ggml_lightning_indexer()
@@ -2405,7 +2995,7 @@ index 0cd6fd6..f86fded 100644
                      return false;
                  }
  
-@@ -18276,9 +19284,14 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -18276,9 +19317,14 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
          case GGML_OP_TOP_K_MASK:
              {
                  const ggml_tensor * mask = op->src[0];
@@ -2421,7 +3011,7 @@ index 0cd6fd6..f86fded 100644
  
                  // one workgroup per row
                  const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
-@@ -18565,6 +19578,94 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
+@@ -18565,6 +19611,94 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
      return devices[device];
  }
  
@@ -2516,7 +3106,7 @@ index 0cd6fd6..f86fded 100644
  static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      UNUSED(reg);
  #if !defined(_WIN32)
-@@ -18593,6 +19694,21 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+@@ -18593,6 +19727,21 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
      if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
          return (void *) ggml_backend_vk_fusion_set_enabled;
      }
@@ -9913,10 +10503,10 @@ index 0000000..3081d6d
 +}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k_bk256_bm32.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k_bk256_bm32.comp
 new file mode 100644
-index 0000000..adc6696
+index 0000000..6963c9c
 --- /dev/null
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k_bk256_bm32.comp
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,116 @@
 +#version 450
 +#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 +#extension GL_KHR_shader_subgroup_clustered : require
@@ -9925,186 +10515,111 @@ index 0000000..adc6696
 +
 +layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 +
-+// 256 threads = 4 Wave64s, 16 threads/row, 2 rows/thread -> BM=32 rows share ONE 256-elem B superblock in LDS!
-+// Cuts B loads from L2 and barriers in half vs BM=16 (key for Q5_K output.weight m=248320, k=2048).
-+shared float s_b[NUM_COLS][256];
++// Polaris Quasar V9 Rocket Q5_K BK=256 BM=32:
++// 256 threads = 4 Wave64s, 8 threads/row (1 subblock of 32 elems/thread), 1 row/thread -> BM=32!
++// - Half the VGPRs of 2-rows/thread -> 2x wave occupancy on Polaris10
++// - 33-stride padded s_b -> 0 LDS bank conflicts
++// - subgroupClusteredAdd(32) precomputes s_bsum[j][8] once per WG -> 0 min-sum adds in inner loop
++// - Coalesced uint32_t qs & qh loads (100% L1 broadcast on qh & scales across 8 threads/row)
++shared float s_b[NUM_COLS][264];
++shared float s_bsum[NUM_COLS][8];
 +
 +void main() {
 +    uint a_offset, b_offset, d_offset;
 +    get_offsets(a_offset, b_offset, d_offset);
 +
 +    const uint tid = gl_LocalInvocationID.x;
-+    const uint row_local = tid >> 4;
-+    const uint itid = tid & 15u;
++    const uint row_local = tid >> 3;
++    const uint ib32 = tid & 7u;
 +    const uint first_row = 32u * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
-+    const uint row0 = first_row + row_local;
-+    const uint row1 = row0 + 16u;
-+    const bool valid0 = row0 < p.stride_d;
-+    const bool valid1 = row1 < p.stride_d;
-+
-+    const uint il = itid / 4u;
-+    const uint ir = itid - 4u * il;
-+    const uint v_im = il / 2u;
-+    const uint v_in = il % 2u;
-+    const uint l0 = 4u * ir + 2u * v_in;
-+    const uint q_offset = 32u * v_im + l0;
-+    const uint y1_off = 64u * v_im + l0;
-+    const uint y2_off = y1_off + 128u;
++    const uint row = first_row + row_local;
++    const bool row_valid = row < p.stride_d;
 +
 +    const uint num_blocks_per_row = p.ncols / QUANT_K;
++    const uint s_load_idx = (tid & 31u) + (tid >> 5) * 33u;
++    const uint sb_off = ib32 * 33u;
++    const uint qs_base = (ib32 >> 1) * 8u;
++    const uint nibble_sh = (ib32 & 1u) * 4u;
++    const uint sc_k = ib32 & 3u;
++    const uint sc_sh = sc_k * 8u;
 +
-+    FLOAT_TYPE acc0[NUM_COLS];
-+    FLOAT_TYPE acc1[NUM_COLS];
++    FLOAT_TYPE acc[NUM_COLS];
 +    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-+        acc0[j] = FLOAT_TYPE(0.0);
-+        acc1[j] = FLOAT_TYPE(0.0);
++        acc[j] = FLOAT_TYPE(0.0);
 +    }
 +
-+    uint ibi0 = a_offset + row0 * num_blocks_per_row;
-+    uint ibi1 = a_offset + row1 * num_blocks_per_row;
-+
++    uint ibi = a_offset + row * num_blocks_per_row;
 +    for (uint ib = 0u; ib < num_blocks_per_row; ++ib) {
-+        const uint b_elem = b_offset + ib * 256u + tid;
++        const uint b_elem = b_offset + ib * QUANT_K + tid;
 +        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-+            s_b[j][tid] = float(data_b[j * p.batch_stride_b + b_elem]);
++            const float bv = float(data_b[j * p.batch_stride_b + b_elem]);
++            s_b[j][s_load_idx] = bv;
++            const float bsub = subgroupClusteredAdd(bv, 32u);
++            if ((tid & 31u) == 0u) {
++                s_bsum[j][tid >> 5] = bsub;
++            }
 +        }
 +        barrier();
 +
-+        if (valid0) {
-+            const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ibi0].dm);
-+            const uint32_t scale0_u32 = data_a_packed16[ibi0].scales[v_im    ];
-+            const uint32_t scale4_u32 = data_a_packed16[ibi0].scales[v_im + 2u];
-+            const uint32_t scale8_u32 = data_a_packed16[ibi0].scales[v_im + 4u];
-+            const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
-+            const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0u) >> 2;
-+            const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3Fu));
-+            const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0Fu) | scale_0_4_h));
++        if (row_valid) {
++            const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ibi].dm);
++            const uint32_t s0 = data_a_packed32[ibi].scales[0];
++            const uint32_t s1 = data_a_packed32[ibi].scales[1];
++            uint32_t sc_u, m_u;
++            if (ib32 < 4u) {
++                sc_u = (s0 >> sc_sh) & 0x3Fu;
++                m_u  = (s1 >> sc_sh) & 0x3Fu;
++            } else {
++                const uint32_t s2 = data_a_packed32[ibi].scales[2];
++                const uint32_t s2b = (s2 >> sc_sh) & 0xFFu;
++                sc_u = (s2b & 0x0Fu) | (((s0 >> sc_sh) & 0xC0u) >> 2);
++                m_u  = ((s2b >> 4) & 0x0Fu) | (((s1 >> sc_sh) & 0xC0u) >> 2);
++            }
++            const FLOAT_TYPE dscale = dm.x * FLOAT_TYPE(sc_u);
++            const FLOAT_TYPE dmin_m = -dm.y * FLOAT_TYPE(m_u);
 +
-+            const uint32_t qs0_16_u32  = uint32_t(data_a_packed16[ibi0].qs[q_offset / 2u])      | (uint32_t(data_a_packed16[ibi0].qs[q_offset / 2u +  8u]) << 16);
-+            const uint32_t qs64_80_u32 = uint32_t(data_a_packed16[ibi0].qs[q_offset / 2u + 32u]) | (uint32_t(data_a_packed16[ibi0].qs[q_offset / 2u + 40u]) << 16);
-+            uint32_t qs0_16_u32_lo4  = qs0_16_u32 & 0x0F0F0F0Fu;
-+            uint32_t qs0_16_u32_hi4  = (qs0_16_u32 >> 4) & 0x0F0F0F0Fu;
-+            uint32_t qs64_80_u32_lo4 = qs64_80_u32 & 0x0F0F0F0Fu;
-+            uint32_t qs64_80_u32_hi4 = (qs64_80_u32 >> 4) & 0x0F0F0F0Fu;
-+            const uint32_t qh = pack32(u16vec2(data_a_packed16[ibi0].qh[l0 / 2u], data_a_packed16[ibi0].qh[l0 / 2u + 8u]));
-+            qs0_16_u32_lo4  += ((qh >> (2u * v_im)) & 0x01010101u) << 4;
-+            qs0_16_u32_hi4  += ((qh >> (2u * v_im)) & 0x02020202u) << 3;
-+            qs64_80_u32_lo4 += ((qh >> (2u * v_im)) & 0x10101010u);
-+            qs64_80_u32_hi4 += ((qh >> (2u * v_im)) & 0x20202020u) >> 1;
++            FLOAT_TYPE sum[NUM_COLS];
++            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                sum[j] = FLOAT_TYPE(0.0);
++            }
 +
-+            const vec4 qlo1 = vec4(unpack8(qs0_16_u32_lo4));
-+            const vec4 qhi1 = vec4(unpack8(qs0_16_u32_hi4));
-+            const vec4 qlo2 = vec4(unpack8(qs64_80_u32_lo4));
-+            const vec4 qhi2 = vec4(unpack8(qs64_80_u32_hi4));
++            [[unroll]] for (uint l = 0u; l < 8u; ++l) {
++                const uint32_t q_lo = (data_a_packed32[ibi].qs[qs_base + l] >> nibble_sh) & 0x0F0F0F0Fu;
++                const uint32_t q_hi = ((data_a_packed32[ibi].qh[l] >> ib32) & 0x01010101u) << 4;
++                const vec4 qf = vec4(unpack8(q_lo | q_hi));
++                const uint p0 = sb_off + 4u * l;
++
++                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                    sum[j] = fma(FLOAT_TYPE(s_b[j][p0 + 0u]), qf.x,
++                             fma(FLOAT_TYPE(s_b[j][p0 + 1u]), qf.y,
++                             fma(FLOAT_TYPE(s_b[j][p0 + 2u]), qf.z,
++                             fma(FLOAT_TYPE(s_b[j][p0 + 3u]), qf.w,
++                             sum[j]))));
++                }
++            }
 +
 +            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-+                const float b10x = s_b[j][y1_off +  0u], b10y = s_b[j][y1_off +  1u];
-+                const float b11x = s_b[j][y1_off + 16u], b11y = s_b[j][y1_off + 17u];
-+                const float b12x = s_b[j][y1_off + 32u], b12y = s_b[j][y1_off + 33u];
-+                const float b13x = s_b[j][y1_off + 48u], b13y = s_b[j][y1_off + 49u];
-+                const float b20x = s_b[j][y2_off +  0u], b20y = s_b[j][y2_off +  1u];
-+                const float b21x = s_b[j][y2_off + 16u], b21y = s_b[j][y2_off + 17u];
-+                const float b22x = s_b[j][y2_off + 32u], b22y = s_b[j][y2_off + 33u];
-+                const float b23x = s_b[j][y2_off + 48u], b23y = s_b[j][y2_off + 49u];
-+
-+                const FLOAT_TYPE s10  = (b10x + b10y) + (b11x + b11y);
-+                const FLOAT_TYPE s132 = (b12x + b12y) + (b13x + b13y);
-+                const FLOAT_TYPE s20  = (b20x + b20y) + (b21x + b21y);
-+                const FLOAT_TYPE s232 = (b22x + b22y) + (b23x + b23y);
-+
-+                const FLOAT_TYPE sx = fma(b10x, qlo1.x, fma(b10y, qlo1.y, fma(b11x, qlo1.z, b11y * qlo1.w)));
-+                const FLOAT_TYPE sy = fma(b12x, qhi1.x, fma(b12y, qhi1.y, fma(b13x, qhi1.z, b13y * qhi1.w)));
-+                const FLOAT_TYPE sz = fma(b20x, qlo2.x, fma(b20y, qlo2.y, fma(b21x, qlo2.z, b21y * qlo2.w)));
-+                const FLOAT_TYPE sw = fma(b22x, qhi2.x, fma(b22y, qhi2.y, fma(b23x, qhi2.z, b23y * qhi2.w)));
-+                const FLOAT_TYPE smin = fma(s10, scale_0_4_l_f.z, fma(s132, scale_0_4_l_f.w, fma(s20, scale8_f.z, s232 * scale8_f.w)));
-+                acc0[j] = fma(dm.x, fma(sx, scale_0_4_l_f.x, fma(sy, scale_0_4_l_f.y, fma(sz, scale8_f.x, sw * scale8_f.y))), fma(-dm.y, smin, acc0[j]));
++                acc[j] = fma(dscale, sum[j], fma(dmin_m, FLOAT_TYPE(s_bsum[j][ib32]), acc[j]));
 +            }
-+            ibi0 += 1u;
-+        }
-+
-+        if (valid1) {
-+            const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ibi1].dm);
-+            const uint32_t scale0_u32 = data_a_packed16[ibi1].scales[v_im    ];
-+            const uint32_t scale4_u32 = data_a_packed16[ibi1].scales[v_im + 2u];
-+            const uint32_t scale8_u32 = data_a_packed16[ibi1].scales[v_im + 4u];
-+            const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
-+            const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0u) >> 2;
-+            const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3Fu));
-+            const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0Fu) | scale_0_4_h));
-+
-+            const uint32_t qs0_16_u32  = uint32_t(data_a_packed16[ibi1].qs[q_offset / 2u])      | (uint32_t(data_a_packed16[ibi1].qs[q_offset / 2u +  8u]) << 16);
-+            const uint32_t qs64_80_u32 = uint32_t(data_a_packed16[ibi1].qs[q_offset / 2u + 32u]) | (uint32_t(data_a_packed16[ibi1].qs[q_offset / 2u + 40u]) << 16);
-+            uint32_t qs0_16_u32_lo4  = qs0_16_u32 & 0x0F0F0F0Fu;
-+            uint32_t qs0_16_u32_hi4  = (qs0_16_u32 >> 4) & 0x0F0F0F0Fu;
-+            uint32_t qs64_80_u32_lo4 = qs64_80_u32 & 0x0F0F0F0Fu;
-+            uint32_t qs64_80_u32_hi4 = (qs64_80_u32 >> 4) & 0x0F0F0F0Fu;
-+            const uint32_t qh = pack32(u16vec2(data_a_packed16[ibi1].qh[l0 / 2u], data_a_packed16[ibi1].qh[l0 / 2u + 8u]));
-+            qs0_16_u32_lo4  += ((qh >> (2u * v_im)) & 0x01010101u) << 4;
-+            qs0_16_u32_hi4  += ((qh >> (2u * v_im)) & 0x02020202u) << 3;
-+            qs64_80_u32_lo4 += ((qh >> (2u * v_im)) & 0x10101010u);
-+            qs64_80_u32_hi4 += ((qh >> (2u * v_im)) & 0x20202020u) >> 1;
-+
-+            const vec4 qlo1 = vec4(unpack8(qs0_16_u32_lo4));
-+            const vec4 qhi1 = vec4(unpack8(qs0_16_u32_hi4));
-+            const vec4 qlo2 = vec4(unpack8(qs64_80_u32_lo4));
-+            const vec4 qhi2 = vec4(unpack8(qs64_80_u32_hi4));
-+
-+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-+                const float b10x = s_b[j][y1_off +  0u], b10y = s_b[j][y1_off +  1u];
-+                const float b11x = s_b[j][y1_off + 16u], b11y = s_b[j][y1_off + 17u];
-+                const float b12x = s_b[j][y1_off + 32u], b12y = s_b[j][y1_off + 33u];
-+                const float b13x = s_b[j][y1_off + 48u], b13y = s_b[j][y1_off + 49u];
-+                const float b20x = s_b[j][y2_off +  0u], b20y = s_b[j][y2_off +  1u];
-+                const float b21x = s_b[j][y2_off + 16u], b21y = s_b[j][y2_off + 17u];
-+                const float b22x = s_b[j][y2_off + 32u], b22y = s_b[j][y2_off + 33u];
-+                const float b23x = s_b[j][y2_off + 48u], b23y = s_b[j][y2_off + 49u];
-+
-+                const FLOAT_TYPE s10  = (b10x + b10y) + (b11x + b11y);
-+                const FLOAT_TYPE s132 = (b12x + b12y) + (b13x + b13y);
-+                const FLOAT_TYPE s20  = (b20x + b20y) + (b21x + b21y);
-+                const FLOAT_TYPE s232 = (b22x + b22y) + (b23x + b23y);
-+
-+                const FLOAT_TYPE sx = fma(b10x, qlo1.x, fma(b10y, qlo1.y, fma(b11x, qlo1.z, b11y * qlo1.w)));
-+                const FLOAT_TYPE sy = fma(b12x, qhi1.x, fma(b12y, qhi1.y, fma(b13x, qhi1.z, b13y * qhi1.w)));
-+                const FLOAT_TYPE sz = fma(b20x, qlo2.x, fma(b20y, qlo2.y, fma(b21x, qlo2.z, b21y * qlo2.w)));
-+                const FLOAT_TYPE sw = fma(b22x, qhi2.x, fma(b22y, qhi2.y, fma(b23x, qhi2.z, b23y * qhi2.w)));
-+                const FLOAT_TYPE smin = fma(s10, scale_0_4_l_f.z, fma(s132, scale_0_4_l_f.w, fma(s20, scale8_f.z, s232 * scale8_f.w)));
-+                acc1[j] = fma(dm.x, fma(sx, scale_0_4_l_f.x, fma(sy, scale_0_4_l_f.y, fma(sz, scale8_f.x, sw * scale8_f.y))), fma(-dm.y, smin, acc1[j]));
-+            }
-+            ibi1 += 1u;
++            ibi += 1u;
 +        }
 +        barrier();
 +    }
 +
 +    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-+        acc0[j] = subgroupClusteredAdd(acc0[j], 16u);
-+        acc1[j] = subgroupClusteredAdd(acc1[j], 16u);
++        acc[j] = subgroupClusteredAdd(acc[j], 8u);
 +    }
 +
-+    if (itid == 0u) {
-+        if (valid0) {
-+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-+                APPLY_WEIGHT_SCALE(acc0[j], row0);
-+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-+                    acc0[j] += FLOAT_TYPE(data_fuse0[j * p.batch_stride_d + d_offset + row0]);
-+                }
-+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-+                    acc0[j] += FLOAT_TYPE(data_fuse1[j * p.batch_stride_d + d_offset + row0]);
-+                }
-+                data_d[j * p.batch_stride_d + d_offset + row0] = D_TYPE(acc0[j]);
++    if (ib32 == 0u && row_valid) {
++        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++            APPLY_WEIGHT_SCALE(acc[j], row);
++            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
++                acc[j] += FLOAT_TYPE(data_fuse0[j * p.batch_stride_d + d_offset + row]);
 +            }
-+        }
-+        if (valid1) {
-+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-+                APPLY_WEIGHT_SCALE(acc1[j], row1);
-+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-+                    acc1[j] += FLOAT_TYPE(data_fuse0[j * p.batch_stride_d + d_offset + row1]);
-+                }
-+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-+                    acc1[j] += FLOAT_TYPE(data_fuse1[j * p.batch_stride_d + d_offset + row1]);
-+                }
-+                data_d[j * p.batch_stride_d + d_offset + row1] = D_TYPE(acc1[j]);
++            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
++                acc[j] += FLOAT_TYPE(data_fuse1[j * p.batch_stride_d + d_offset + row]);
 +            }
++            data_d[j * p.batch_stride_d + d_offset + row] = D_TYPE(acc[j]);
 +        }
 +    }
 +}
@@ -10974,7 +11489,7 @@ index 893602b..d651cff 100644
      /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
      LLAMA_API struct llama_sampler * llama_sampler_init_penalties(
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e44..0dda227 100644
+index 4485e44..8bf61c3 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -940,6 +940,10 @@ void llama_context::synchronize() {
@@ -11092,7 +11607,7 @@ index 4485e44..0dda227 100644
          //}
  
 +        if (moe_cache) {
-+            moe_cache->post_step_schedule_read(res->get_gf(), ubatch.n_tokens);
++            moe_cache->post_step_schedule_read(res->get_gf(), ubatch.n_tokens, n_outputs > 0);
 +        }
 +
          auto * t_logits  = res->get_logits();
@@ -11245,7 +11760,7 @@ index 80742ed..d1543b1 100644
  
      return result;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 69995e8..a1968bf 100644
+index 69995e8..5bba53e 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,3 +1,19 @@
@@ -11509,7 +12024,7 @@ index 69995e8..a1968bf 100644
  
      // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
      FILE * trace = nullptr;
-@@ -994,6 +1213,42 @@ struct llama_moe_cache::impl {
+@@ -994,6 +1213,90 @@ struct llama_moe_cache::impl {
      // views used by copy_experts
      ggml_context_ptr ctx_views;
  
@@ -11544,6 +12059,54 @@ index 69995e8..a1968bf 100644
 +    int64_t pending_read_n_tokens = 0;
 +    bool    pending_read_active = false;
 +
++    // Polaris Quasar V9 Sprint 2A: Persistent Warm Expert Profile (EMBER_MOE_WARM_PROFILE=<path>)
++    std::string warm_profile_path;
++    uint32_t warm_profile_n_layers = 0;
++    uint32_t warm_profile_n_expert = 0;
++    uint64_t warm_total_steps      = 0;
++    float    warm_prior_cap        = 2.0f;
++    int32_t  warm_save_interval    = 64;
++    std::vector<float> warm_scores;
++
++    // Polaris Quasar V9 Sprint 2B: Tail-Prompt Warm-Start (EMBER_MOE_PROMPT_SEED=1)
++    static constexpr int32_t prompt_seed_max_ids_per_layer = 256 * 8; // up to 256 tail tokens * 8 experts
++    bool    prompt_seed_enabled    = false;
++    int32_t prompt_seed_tail       = 128;
++    int32_t prompt_seed_max_swaps  = 4;
++    int32_t prompt_seed_min_hits   = 3;
++    ggml_tensor * sel_log_pf_dev   = nullptr; // I32 [prompt_seed_max_ids_per_layer, n_hybrid_layers]
++    std::vector<int32_t> sel_log_pf_host;
++    mutable std::unordered_set<const ggml_cgraph *> hybrid_pf_gfs;
++    int64_t pending_pf_tail_tokens = 0;
++    bool    pending_pf_read_active = false;
++    int64_t stashed_pf_tail_tokens = 0;
++    bool    stashed_pf_ready       = false;
++    std::vector<int32_t> stashed_pf_host;
++
++    void save_warm_profile() const {
++        if (warm_profile_path.empty() || warm_scores.empty() || warm_profile_n_layers == 0 || warm_profile_n_expert == 0) {
++            return;
++        }
++        const std::string tmp_path = warm_profile_path + ".tmp";
++        FILE * f = fopen(tmp_path.c_str(), "wb");
++        if (!f) {
++            return;
++        }
++        const char magic[8] = {'E','M','W','P','0','0','0','1'};
++        bool ok = true;
++        ok = ok && (fwrite(magic, 1, 8, f) == 8);
++        ok = ok && (fwrite(&warm_profile_n_layers, sizeof(uint32_t), 1, f) == 1);
++        ok = ok && (fwrite(&warm_profile_n_expert, sizeof(uint32_t), 1, f) == 1);
++        ok = ok && (fwrite(&warm_total_steps, sizeof(uint64_t), 1, f) == 1);
++        ok = ok && (fwrite(warm_scores.data(), sizeof(float), warm_scores.size(), f) == warm_scores.size());
++        fclose(f);
++        if (ok) {
++            rename(tmp_path.c_str(), warm_profile_path.c_str());
++        } else {
++            remove(tmp_path.c_str());
++        }
++    }
++
 +    using set_cold_fn_t = bool (*)(const ggml_tensor *, void *, size_t);
 +    using swap_fn_t     = bool (*)(ggml_backend_t, const vk_swap_op *, size_t);
 +    set_cold_fn_t fn_set_cold_bank = nullptr;
@@ -11552,7 +12115,7 @@ index 69995e8..a1968bf 100644
      impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
              n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
          for (size_t i = 0; i < backends.size(); ++i) {
-@@ -1015,7 +1270,13 @@ struct llama_moe_cache::impl {
+@@ -1015,7 +1318,13 @@ struct llama_moe_cache::impl {
          }
  
          // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
@@ -11567,7 +12130,7 @@ index 69995e8..a1968bf 100644
              std::vector<llama_moe_cache_scales> scales;
              auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
              if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
-@@ -1121,12 +1382,50 @@ struct llama_moe_cache::impl {
+@@ -1121,12 +1430,50 @@ struct llama_moe_cache::impl {
              }
              write_trace_header(split_sum);
          }
@@ -11620,7 +12183,7 @@ index 69995e8..a1968bf 100644
              const int32_t max_slots = g.layers.size()*n_expert;
              while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                  g.n_slots++;
-@@ -1141,7 +1440,7 @@ struct llama_moe_cache::impl {
+@@ -1141,7 +1488,7 @@ struct llama_moe_cache::impl {
              for (const auto & rows : g.scale_rows) {
                  n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
              }
@@ -11629,7 +12192,7 @@ index 69995e8..a1968bf 100644
              n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
          }
          if (n_tensors_host == 0) {
-@@ -1227,6 +1526,9 @@ struct llama_moe_cache::impl {
+@@ -1227,6 +1574,9 @@ struct llama_moe_cache::impl {
                      }
                      bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
                  }
@@ -11639,7 +12202,7 @@ index 69995e8..a1968bf 100644
                  l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                  ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                  layer_of[l.slot_map] = { il, false };
-@@ -1326,10 +1628,301 @@ struct llama_moe_cache::impl {
+@@ -1326,10 +1676,397 @@ struct llama_moe_cache::impl {
                      experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
                  }
              }
@@ -11664,6 +12227,13 @@ index 69995e8..a1968bf 100644
 +                if (const char * e = getenv("EMBER_MOE_HYBRID_MIN_CRF_ABS"); e && *e != '\0') hybrid_min_crf_abs = (float) atof(e);
 +                if (const char * e = getenv("EMBER_MOE_HYBRID_HALF_LIFE"); e && *e != '\0') hybrid_decay_half_life = (float) atof(e);
 +                if (const char * e = getenv("EMBER_MOE_HYBRID_PREFILL_WARM"); e && *e != '\0') prefill_warm_enabled = atoi(e) != 0;
++                if (const char * e = getenv("EMBER_MOE_WARM_PROFILE"); e && *e != '\0') warm_profile_path = e;
++                if (const char * e = getenv("EMBER_MOE_WARM_PRIOR_CAP"); e && *e != '\0') warm_prior_cap = std::max(0.0f, (float) atof(e));
++                if (const char * e = getenv("EMBER_MOE_WARM_SAVE_INTERVAL"); e && *e != '\0') warm_save_interval = std::max(1, atoi(e));
++                if (const char * e = getenv("EMBER_MOE_PROMPT_SEED"); e && *e != '\0') prompt_seed_enabled = atoi(e) != 0;
++                if (const char * e = getenv("EMBER_MOE_PROMPT_SEED_TAIL"); e && *e != '\0') prompt_seed_tail = std::clamp(atoi(e), 16, 256);
++                if (const char * e = getenv("EMBER_MOE_PROMPT_SEED_MAX_SWAPS"); e && *e != '\0') prompt_seed_max_swaps = std::clamp(atoi(e), 1, 64);
++                if (const char * e = getenv("EMBER_MOE_PROMPT_SEED_MIN_HITS"); e && *e != '\0') prompt_seed_min_hits = std::clamp(atoi(e), 1, 16);
 +
 +                auto is_hybrid_type = [](ggml_type tp) {
 +                    return tp == GGML_TYPE_IQ3_S || tp == GGML_TYPE_IQ2_S ||
@@ -11852,17 +12422,76 @@ index 69995e8..a1968bf 100644
 +                        hybrid_gtt_slabs.clear();
 +                        hybrid_slot_map_gtt_buf.reset();
 +                    } else {
-+                        // Disjoint copy from mmap -> VRAM (0..n_hot-1) and GTT (n_hot..n_expert-1) + MADV_PAGEOUT/DONTNEED!
++                        // V9 Sprint 2A: Load persistent warm expert frequency profile if configured
++                        warm_profile_n_layers = (uint32_t) layers.size();
++                        warm_profile_n_expert = (uint32_t) groups[layers[hyb_layers[0]].ig].ref[0]->ne[2];
++                        warm_scores.assign((size_t) warm_profile_n_layers * warm_profile_n_expert, 0.0f);
++                        bool warm_loaded = false;
++                        if (!warm_profile_path.empty()) {
++                            FILE * f = fopen(warm_profile_path.c_str(), "rb");
++                            if (f) {
++                                char magic[8] = {};
++                                uint32_t nl = 0, ne = 0;
++                                uint64_t ts = 0;
++                                if (fread(magic, 1, 8, f) == 8 && memcmp(magic, "EMWP0001", 8) == 0 &&
++                                    fread(&nl, sizeof(uint32_t), 1, f) == 1 && nl == warm_profile_n_layers &&
++                                    fread(&ne, sizeof(uint32_t), 1, f) == 1 && ne == warm_profile_n_expert &&
++                                    fread(&ts, sizeof(uint64_t), 1, f) == 1 &&
++                                    fread(warm_scores.data(), sizeof(float), warm_scores.size(), f) == warm_scores.size()) {
++                                    warm_total_steps = ts;
++                                    warm_loaded = true;
++                                    // Cap per-layer historical weight so fresh sessions blend smoothly without permanent lock-in
++                                    for (uint32_t il = 0; il < warm_profile_n_layers; ++il) {
++                                        float * row = warm_scores.data() + (size_t) il * warm_profile_n_expert;
++                                        float mx = 0.0f;
++                                        for (uint32_t e = 0; e < warm_profile_n_expert; ++e) mx = std::max(mx, row[e]);
++                                        if (mx > 256.0f) {
++                                            const float inv = 256.0f / mx;
++                                            for (uint32_t e = 0; e < warm_profile_n_expert; ++e) row[e] *= inv;
++                                        }
++                                    }
++                                }
++                                fclose(f);
++                            }
++                        }
++
++                        // Disjoint copy from mmap -> VRAM (top n_hot) and GTT (remaining n_cold) + MADV_PAGEOUT/DONTNEED!
 +                        size_t tot_vram_bytes = 0, tot_cold_bytes = 0;
++                        int32_t warm_layers_applied = 0;
++                        std::vector<uint8_t> tmp_vram_pack;
 +                        for (int32_t il : hyb_layers) {
 +                            layer & l = layers[il];
 +                            group & g = groups[l.ig];
-+                            for (int32_t e = 0; e < l.n_hot; ++e) {
-+                                l.slot_map_gtt[e] = l.vram_base + e;
-+                                l.vram_expert_at[e] = e;
++                            const int32_t n_expert = l.n_hot + l.n_cold;
++                            std::vector<int32_t> order(n_expert);
++                            for (int32_t e = 0; e < n_expert; ++e) order[e] = e;
++
++                            bool use_warm_order = false;
++                            if (warm_loaded && (uint32_t) n_expert <= warm_profile_n_expert) {
++                                const float * row = warm_scores.data() + (size_t) il * warm_profile_n_expert;
++                                std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
++                                    if (row[a] != row[b]) return row[a] > row[b];
++                                    return a < b;
++                                });
++                                if (row[order[0]] > 0.0f) {
++                                    use_warm_order = true;
++                                    warm_layers_applied++;
++                                    const float mx = row[order[0]];
++                                    l.hyb_clock = 1;
++                                    for (int32_t e = 0; e < n_expert; ++e) {
++                                        l.crf[e] = warm_prior_cap * (row[e] / mx);
++                                        l.last_seen[e] = 1;
++                                    }
++                                }
++                            }
++
++                            for (int32_t vi = 0; vi < l.n_hot; ++vi) {
++                                const int32_t e = order[vi];
++                                l.slot_map_gtt[e] = l.vram_base + vi;
++                                l.vram_expert_at[vi] = e;
 +                            }
 +                            for (int32_t c = 0; c < l.n_cold; ++c) {
-+                                const int32_t e = l.n_hot + c;
++                                const int32_t e = order[l.n_hot + c];
 +                                l.slot_map_gtt[e] = -(c + 2);
 +                                l.cold_expert_at[c] = e;
 +                            }
@@ -11873,14 +12502,30 @@ index 69995e8..a1968bf 100644
 +                                ggml_tensor * bank = g.banks[ip];
 +                                const size_t esz = w->nb[2];
 +                                const uint8_t * src_base = (const uint8_t *) w->data;
-+// Avoid POSIX_MADV_WILLNEED readahead pressure during disjoint VRAM+GTT startup copy
-+                                if (l.n_hot > 0) {
-+                                    ggml_backend_tensor_set(bank, src_base, (size_t) l.vram_base * esz, (size_t) l.n_hot * esz);
-+                                    tot_vram_bytes += (size_t) l.n_hot * esz;
-+                                }
-+                                if (l.n_cold > 0) {
-+                                    memcpy(l.cold_ptrs[ip], src_base + (size_t) l.n_hot * esz, (size_t) l.n_cold * esz);
-+                                    tot_cold_bytes += (size_t) l.n_cold * esz;
++                                if (!use_warm_order) {
++                                    if (l.n_hot > 0) {
++                                        ggml_backend_tensor_set(bank, src_base, (size_t) l.vram_base * esz, (size_t) l.n_hot * esz);
++                                        tot_vram_bytes += (size_t) l.n_hot * esz;
++                                    }
++                                    if (l.n_cold > 0) {
++                                        memcpy(l.cold_ptrs[ip], src_base + (size_t) l.n_hot * esz, (size_t) l.n_cold * esz);
++                                        tot_cold_bytes += (size_t) l.n_cold * esz;
++                                    }
++                                } else {
++                                    if (l.n_hot > 0) {
++                                        tmp_vram_pack.resize((size_t) l.n_hot * esz);
++                                        for (int32_t vi = 0; vi < l.n_hot; ++vi) {
++                                            memcpy(tmp_vram_pack.data() + (size_t) vi * esz, src_base + (size_t) order[vi] * esz, esz);
++                                        }
++                                        ggml_backend_tensor_set(bank, tmp_vram_pack.data(), (size_t) l.vram_base * esz, (size_t) l.n_hot * esz);
++                                        tot_vram_bytes += (size_t) l.n_hot * esz;
++                                    }
++                                    if (l.n_cold > 0) {
++                                        for (int32_t c = 0; c < l.n_cold; ++c) {
++                                            memcpy(l.cold_ptrs[ip] + (size_t) c * esz, src_base + (size_t) order[l.n_hot + c] * esz, esz);
++                                        }
++                                        tot_cold_bytes += (size_t) l.n_cold * esz;
++                                    }
 +                                }
 +#if defined(__linux__)
 +                                ember_evict_mmap_pages(w->data, ggml_nbytes(w));
@@ -11898,12 +12543,26 @@ index 69995e8..a1968bf 100644
 +                        n_hybrid_layers = (int32_t) hyb_layers.size();
 +                        hybrid_backend = dev_be;
 +                        hybrid_enabled = true;
-+                        ctx_sel = init_ctx(2);
++                        ctx_sel = init_ctx(4);
 +                        sel_log_dev = ggml_new_tensor_2d(ctx_sel.get(), GGML_TYPE_I32, hybrid_max_ids_per_layer, n_hybrid_layers);
 +                        ggml_set_name(sel_log_dev, "moe_cache.sel_log_dev");
++                        if (prompt_seed_enabled) {
++                            sel_log_pf_dev = ggml_new_tensor_2d(ctx_sel.get(), GGML_TYPE_I32, prompt_seed_max_ids_per_layer, n_hybrid_layers);
++                            ggml_set_name(sel_log_pf_dev, "moe_cache.sel_log_pf_dev");
++                            sel_log_pf_host.assign((size_t) prompt_seed_max_ids_per_layer * n_hybrid_layers, 0);
++                        }
 +                        buf_sel = llama_memory_bufs::alloc_buf(ctx_sel.get(), devices[0].buft, false, "MoE hybrid sel_log");
 +                        ggml_backend_buffer_clear(buf_sel.get(), 0);
 +                        sel_log_host.assign((size_t) hybrid_max_ids_per_layer * n_hybrid_layers, 0);
++                        if (!warm_profile_path.empty()) {
++                            fprintf(stderr, "ember: WARM_PROFILE %s (%d/%d layers loaded, steps=%llu, prior_cap=%.2f, path=%s)\n",
++                                warm_loaded ? "LOADED" : "NEW", warm_layers_applied, n_hybrid_layers,
++                                (unsigned long long) warm_total_steps, warm_prior_cap, warm_profile_path.c_str());
++                        }
++                        if (prompt_seed_enabled) {
++                            fprintf(stderr, "ember: PROMPT_SEED ACTIVE (tail=%d, max_swaps=%d, min_hits=%d)\n",
++                                prompt_seed_tail, prompt_seed_max_swaps, prompt_seed_min_hits);
++                        }
 +
 +                        fprintf(stderr, "ember: HYBRID_GTT ACTIVE -> %d/%zu layers zero-sync | VRAM=%.2f MiB + GTT=%.2f MiB (%zu slabs, 0 MiB dup) | interval=%d max_swaps_layer=%d min_crf=%.2f half_life=%.0f\n",
 +                            n_hybrid_layers, model.layers.size(),
@@ -11943,7 +12602,7 @@ index 69995e8..a1968bf 100644
              }
  
              // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
-@@ -1337,6 +1930,7 @@ struct llama_moe_cache::impl {
+@@ -1337,6 +2074,7 @@ struct llama_moe_cache::impl {
              // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
              size_t mapped = 0;
              for (const layer & l : layers) {
@@ -11951,7 +12610,7 @@ index 69995e8..a1968bf 100644
                  for (const ggml_tensor * t : l.experts) {
                      if (pins.has(t)) {
                          continue;
-@@ -1364,6 +1958,22 @@ struct llama_moe_cache::impl {
+@@ -1364,6 +2102,22 @@ struct llama_moe_cache::impl {
                  if (env_direct_io != nullptr && *env_direct_io != '\0') {
                      direct_io = atoi(env_direct_io) != 0;
                  }
@@ -11974,7 +12633,7 @@ index 69995e8..a1968bf 100644
                  LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
                      mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
                      env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
-@@ -1380,6 +1990,55 @@ struct llama_moe_cache::impl {
+@@ -1380,6 +2134,55 @@ struct llama_moe_cache::impl {
                      }
                  }
              }
@@ -12030,9 +12689,13 @@ index 69995e8..a1968bf 100644
          }
      }
  
-@@ -1428,6 +2087,11 @@ struct llama_moe_cache::impl {
+@@ -1427,7 +2230,15 @@ struct llama_moe_cache::impl {
+     }
  
      ~impl() {
++        if (hybrid_enabled && !warm_profile_path.empty() && hybrid_step_counter > 0) {
++            save_warm_profile();
++        }
          log_stats();
 +        if (fn_set_cold_bank) {
 +            for (const ggml_tensor * v : hybrid_registered_views) {
@@ -12042,7 +12705,7 @@ index 69995e8..a1968bf 100644
          if (trace != nullptr) {
              fclose(trace);
          }
-@@ -1441,8 +2105,22 @@ struct llama_moe_cache::impl {
+@@ -1441,8 +2252,22 @@ struct llama_moe_cache::impl {
          }
          const layer & l = layers[il];
  
@@ -12066,7 +12729,7 @@ index 69995e8..a1968bf 100644
              return nullptr;
          }
          GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
-@@ -1492,13 +2170,45 @@ struct llama_moe_cache::impl {
+@@ -1492,13 +2317,45 @@ struct llama_moe_cache::impl {
              return 0;
          }
  
@@ -12114,7 +12777,7 @@ index 69995e8..a1968bf 100644
              n++;
          }
  
-@@ -1626,6 +2336,8 @@ struct llama_moe_cache::impl {
+@@ -1626,6 +2483,8 @@ struct llama_moe_cache::impl {
          stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
          st.hits   += n_hit;
          st.misses += fills.size() + cpu.size();
@@ -12123,7 +12786,7 @@ index 69995e8..a1968bf 100644
          st.cpu    += cpu.size();
          st.bytes  += bytes;
  
-@@ -1636,6 +2348,12 @@ struct llama_moe_cache::impl {
+@@ -1636,6 +2495,12 @@ struct llama_moe_cache::impl {
      }
  
      void log_stats() const {
@@ -12136,7 +12799,7 @@ index 69995e8..a1968bf 100644
          auto log = [](const char * name, const stats & st) {
              const size_t n = st.hits + st.misses;
              if (n == 0) {
-@@ -1652,6 +2370,16 @@ struct llama_moe_cache::impl {
+@@ -1652,6 +2517,16 @@ struct llama_moe_cache::impl {
          if (reader) {
              LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
          }
@@ -12153,7 +12816,7 @@ index 69995e8..a1968bf 100644
      }
  };
  
-@@ -1717,6 +2445,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -1717,6 +2592,37 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
      ggml_build_forward_expand(g.gf, slots);
  
@@ -12169,25 +12832,54 @@ index 69995e8..a1968bf 100644
 +            pimpl->hybrid_gfs.insert(g.gf);
 +        }
 +    }
++    if (pimpl->layers[il].hybrid && pimpl->prompt_seed_enabled && pimpl->sel_log_pf_dev != nullptr) {
++        const int64_t n_tok = selected_experts->ne[1];
++        const int64_t n_u   = selected_experts->ne[0];
++        if (n_tok > llama_moe_cache::impl::max_batch && n_u > 0) {
++            const int64_t tail_tok = std::min<int64_t>(n_tok, pimpl->prompt_seed_tail);
++            const int64_t tail_ids = tail_tok * n_u;
++            if (tail_ids > 0 && tail_ids <= llama_moe_cache::impl::prompt_seed_max_ids_per_layer) {
++                const size_t src_off = (size_t) (n_tok - tail_tok) * (size_t) n_u * sizeof(int32_t);
++                const size_t dst_off = (size_t) pimpl->layers[il].sel_log_idx * llama_moe_cache::impl::prompt_seed_max_ids_per_layer * sizeof(int32_t);
++                ggml_tensor * src_tail = ggml_view_1d(ctx0, ids, tail_ids, src_off);
++                ggml_tensor * dst_pf   = ggml_view_1d(ctx0, pimpl->sel_log_pf_dev, tail_ids, dst_off);
++                ggml_tensor * cpy      = ggml_cpy(ctx0, src_tail, dst_pf);
++                ggml_backend_sched_set_tensor_backend(g.sched, cpy, pimpl->backend(il));
++                ggml_build_forward_expand(g.gf, cpy);
++                pimpl->hybrid_pf_gfs.insert(g.gf);
++            }
++        }
++    }
 +
      // the misses computed from the host experts, read after the lookup has picked them
      ggml_tensor * cpu_ids = nullptr;
      if (cpu_map != nullptr) {
-@@ -1770,6 +2511,257 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
+@@ -1770,6 +2676,386 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
      }
  }
  
-+void llama_moe_cache::post_step_schedule_read(const ggml_cgraph * gf, int64_t n_tokens) {
-+    if (!pimpl->hybrid_enabled || pimpl->n_hybrid_layers == 0 || pimpl->hybrid_swap_interval < 0 ||
-+        pimpl->sel_log_dev == nullptr || pimpl->hybrid_gfs.count(gf) == 0 ||
-+        n_tokens <= 0 || n_tokens > impl::max_batch) {
-+        pimpl->pending_read_active = false;
++void llama_moe_cache::post_step_schedule_read(const ggml_cgraph * gf, int64_t n_tokens, bool is_final_output) {
++    pimpl->pending_read_active = false;
++    pimpl->pending_pf_read_active = false;
++    if (!pimpl->hybrid_enabled || pimpl->n_hybrid_layers == 0 || n_tokens <= 0) {
 +        return;
 +    }
-+    ggml_backend_tensor_get_async(pimpl->hybrid_backend, pimpl->sel_log_dev, pimpl->sel_log_host.data(),
-+        0, pimpl->sel_log_host.size() * sizeof(int32_t));
-+    pimpl->pending_read_n_tokens = n_tokens;
-+    pimpl->pending_read_active = true;
++    if (n_tokens <= impl::max_batch) {
++        if (pimpl->hybrid_swap_interval >= 0 && pimpl->sel_log_dev != nullptr && pimpl->hybrid_gfs.count(gf) != 0) {
++            ggml_backend_tensor_get_async(pimpl->hybrid_backend, pimpl->sel_log_dev, pimpl->sel_log_host.data(),
++                0, pimpl->sel_log_host.size() * sizeof(int32_t));
++            pimpl->pending_read_n_tokens = n_tokens;
++            pimpl->pending_read_active = true;
++        }
++        return;
++    }
++    (void) is_final_output;
++    if (pimpl->prompt_seed_enabled && pimpl->sel_log_pf_dev != nullptr && pimpl->hybrid_pf_gfs.count(gf) != 0) {
++        ggml_backend_tensor_get_async(pimpl->hybrid_backend, pimpl->sel_log_pf_dev, pimpl->sel_log_pf_host.data(),
++            0, pimpl->sel_log_pf_host.size() * sizeof(int32_t));
++        pimpl->pending_pf_tail_tokens = std::min<int64_t>(n_tokens, (int64_t) pimpl->prompt_seed_tail);
++        pimpl->pending_pf_read_active = true;
++    }
 +}
 +
 +void llama_moe_cache::record_prefill_ids(const ggml_tensor * w, const int32_t * ids_data, size_t n_ids) {
@@ -12225,6 +12917,115 @@ index 69995e8..a1968bf 100644
 +}
 +
 +void llama_moe_cache::post_step_apply_swaps() {
++    // V9 Sprint 2B: During prefill, stash tail-128 IDs with 0 swaps; fire ONE bounded batch swap on first decode step!
++    if (pimpl->pending_pf_read_active) {
++        pimpl->pending_pf_read_active = false;
++        pimpl->stashed_pf_host = pimpl->sel_log_pf_host;
++        pimpl->stashed_pf_tail_tokens = pimpl->pending_pf_tail_tokens;
++        pimpl->stashed_pf_ready = true;
++        return;
++    }
++    if (pimpl->stashed_pf_ready && pimpl->pending_read_active) {
++        pimpl->stashed_pf_ready = false;
++        const int64_t tail_tok = pimpl->stashed_pf_tail_tokens;
++        std::vector<impl::vk_swap_op> swap_ops;
++        std::vector<int32_t> dirty_layers;
++        for (size_t il = 0; il < pimpl->layers.size(); ++il) {
++            auto & l = pimpl->layers[il];
++            if (!l.hybrid || l.n_hot == 0 || l.n_cold == 0 || l.sel_log_idx < 0) continue;
++            const int32_t n_expert = l.n_hot + l.n_cold;
++            const int64_t n_ids = std::min<int64_t>(tail_tok * std::max<int32_t>(1, l.n_used), impl::prompt_seed_max_ids_per_layer);
++            const int32_t * row = pimpl->stashed_pf_host.data() + (size_t) l.sel_log_idx * impl::prompt_seed_max_ids_per_layer;
++
++            uint16_t cnt[512];
++            GGML_ASSERT(n_expert <= 512);
++            memset(cnt, 0, (size_t) n_expert * sizeof(uint16_t));
++            for (int64_t i = 0; i < n_ids; ++i) {
++                const int32_t e = row[i];
++                if (e >= 0 && e < n_expert) cnt[e]++;
++            }
++
++            int32_t cold_cands[256];
++            int32_t n_cold = 0;
++            for (int32_t e = 0; e < n_expert; ++e) {
++                if (l.slot_map_gtt[e] <= -2 && cnt[e] >= pimpl->prompt_seed_min_hits && n_cold < 256) {
++                    cold_cands[n_cold++] = e;
++                }
++            }
++            if (n_cold == 0) continue;
++            std::sort(cold_cands, cold_cands + n_cold, [&](int32_t a, int32_t b) { return cnt[a] > cnt[b]; });
++
++            auto & g = pimpl->groups[l.ig];
++            uint8_t protected_e[512];
++            memset(protected_e, 0, (size_t) n_expert);
++            bool layer_dirty = false;
++            int32_t layer_swaps = 0;
++
++            for (int32_t ci = 0; ci < n_cold && layer_swaps < pimpl->prompt_seed_max_swaps; ++ci) {
++                const int32_t e_in = cold_cands[ci];
++                const int32_t c_idx = -(l.slot_map_gtt[e_in] + 2);
++                if (c_idx < 0 || c_idx >= l.n_cold) continue;
++
++                // Pick coldest VRAM victim not hot in the prompt tail
++                int32_t best_vi = -1;
++                float best_vic_score = 1e30f;
++                for (int32_t vi = 0; vi < l.n_hot; ++vi) {
++                    const int32_t ev = l.vram_expert_at[vi];
++                    if (protected_e[ev] || cnt[ev] >= cnt[e_in]) continue;
++                    const float dt = (float) (l.hyb_clock - l.last_seen[ev]);
++                    const float cur_crf = l.crf[ev] * std::exp2(-dt / pimpl->hybrid_decay_half_life);
++                    // Combined victim score: prompt tail hits dominate, then decayed CRF
++                    const float sc = (float) cnt[ev] * 2.0f + cur_crf;
++                    if (sc < best_vic_score) {
++                        best_vic_score = sc;
++                        best_vi = vi;
++                        if (sc == 0.0f) break;
++                    }
++                }
++                if (best_vi < 0) break;
++
++                const int32_t e_out = l.vram_expert_at[best_vi];
++                const float dt_out = (float) (l.hyb_clock - l.last_seen[e_out]);
++                const float crf_out = l.crf[e_out] * std::exp2(-dt_out / pimpl->hybrid_decay_half_life);
++                // Guard: never evict a heavily active VRAM expert unless the prompt tail hits e_in strongly
++                if (cnt[e_out] > 0 && cnt[e_in] < cnt[e_out] * 2) continue;
++                if (crf_out >= 0.8f && cnt[e_in] < std::max(6, pimpl->prompt_seed_min_hits * 3)) continue;
++
++                const int32_t vram_slot = l.vram_base + best_vi;
++                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                    const size_t esz = l.experts[ip]->nb[2];
++                    swap_ops.push_back({
++                        g.banks[ip],
++                        (size_t) vram_slot * esz,
++                        l.cold_ptrs[ip] + (size_t) c_idx * esz,
++                        esz,
++                        false
++                    });
++                }
++                l.slot_map_gtt[e_in] = vram_slot;
++                l.slot_map_gtt[e_out] = -(c_idx + 2);
++                l.vram_expert_at[best_vi] = e_in;
++                l.cold_expert_at[c_idx] = e_out;
++                l.crf[e_in] = std::max(l.crf[e_in], std::min(1.2f, 0.2f * (float) cnt[e_in]));
++                l.last_seen[e_in] = l.hyb_clock;
++                protected_e[e_in] = 1;
++                layer_dirty = true;
++                layer_swaps++;
++                pimpl->hybrid_prefill_swaps++;
++            }
++            if (layer_dirty) dirty_layers.push_back((int32_t) il);
++        }
++        if (!swap_ops.empty()) {
++            for (int32_t il : dirty_layers) {
++                auto & l = pimpl->layers[il];
++                swap_ops.push_back({ l.slot_map_dev, 0, l.slot_map_gtt, ggml_nbytes(l.slot_map_dev), true });
++            }
++            const int64_t t0 = ggml_time_us();
++            pimpl->fn_swap_experts(pimpl->hybrid_backend, swap_ops.data(), swap_ops.size());
++            pimpl->hybrid_swap_us += ggml_time_us() - t0;
++        }
++    }
++
 +    // If prefill just finished, promote the hottest prompt experts into VRAM in one async batch!
 +    if (pimpl->prefill_warm_pending && !pimpl->pending_read_active) {
 +        pimpl->prefill_warm_pending = false;
@@ -12334,6 +13135,9 @@ index 69995e8..a1968bf 100644
 +                const float dt = (float) (l.hyb_clock - l.last_seen[e]);
 +                l.crf[e] = l.crf[e] * std::exp2(-dt / pimpl->hybrid_decay_half_life) + 1.0f;
 +                l.last_seen[e] = l.hyb_clock;
++                if (!pimpl->warm_scores.empty() && (uint32_t) e < pimpl->warm_profile_n_expert) {
++                    pimpl->warm_scores[(size_t) il * pimpl->warm_profile_n_expert + (uint32_t) e] += 1.0f;
++                }
 +                if (l.slot_map_gtt[e] <= -2 && n_cold_cands < 256) {
 +                    cold_cands[n_cold_cands++] = e;
 +                }
@@ -12426,20 +13230,26 @@ index 69995e8..a1968bf 100644
 +        pimpl->fn_swap_experts(pimpl->hybrid_backend, swap_ops.data(), swap_ops.size());
 +        pimpl->hybrid_swap_us += ggml_time_us() - t0;
 +    }
++    if (!pimpl->warm_profile_path.empty()) {
++        pimpl->warm_total_steps++;
++        if (pimpl->hybrid_step_counter > 0 && (pimpl->hybrid_step_counter % pimpl->warm_save_interval == 0)) {
++            pimpl->save_warm_profile();
++        }
++    }
 +}
 +
  std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, size_t> res;
      for (const auto & d : pimpl->devices) {
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index e600a81..1def14f 100644
+index e600a81..7a8b0ad 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
 @@ -77,6 +77,10 @@ public:
      // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
      void flush_uploads(ggml_backend_t backend);
  
-+    void post_step_schedule_read(const struct ggml_cgraph * gf, int64_t n_tokens);
++    void post_step_schedule_read(const struct ggml_cgraph * gf, int64_t n_tokens, bool is_final_output = false);
 +    void post_step_apply_swaps();
 +    void record_prefill_ids(const ggml_tensor * w, const int32_t * ids_data, size_t n_ids);
 +

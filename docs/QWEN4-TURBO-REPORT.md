@@ -281,3 +281,50 @@ A **Polaris Quasar v8** atacou diretamente o último teto estrutural de sessões
 ### 4. Artefatos & Checkpoint Imutável v8
 - `~/qwen4-ember-lab/checkpoint-turbo-v8/` (**`64` arquivos verificados `OK` via `sha256sum -c SHA256SUMS`**, binários, shaders, launchers e `qwen4-polaris-turbo-v8.patch` de `12.785` linhas / `642.574` bytes validado com `git apply --check` sobre `0a59041a`).
 - Repositório local sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/run-qwen4-turbo-{32,64,128,192,256}k.sh`, `benchmarks/bench-v4.py`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`.
+
+
+---
+
+## Polaris Quasar v9 — Quebrando a Barreira dos `100 t/s` na RX 590: SAM `0.00 ms` Speculation, Warm Expert Profile, `Q5_K` Rocket `lm_head` (`2.192 GFLOP/s`), `MULTI_ADD` + `HC_POST_GATE3` (`-408` dispatches) & Cost-Model MTP (`Ora-2.6bpw`)
+
+### 1. Resumo Executivo (v9 vs v8)
+A **Polaris Quasar v9** combinou uma auditoria completa por op com `GGML_VK_PERF_LOGGER=1` + port algorítmico puro de técnicas de ponta (`extensa` / Vulkan GCN sem Tensor Cores nem `dp4a`), quebrando pela primeira vez a marca histórica de **`100.48 t/s`** em `32K` e **`96.00 t/s`** em `128K Hero` numa AMD Radeon RX 590 8 GB de 2018 — com **`0.00 MiB`** de VRAM adicional, **`0.0000%` Δ PPL** nos 3 gates e hashes `SHA256` **100% idênticos à v8** em todos os perfis (`mix`, `sam-edit`, `long4k`, `full27k` e `long80k`):
+
+| Perfil (`Ora-2.6bpw`, c/ GPU `--presence-penalty 0.35`) | Zero-Sync | KV (Alocação) | V8 (`1.8K` / Longo) | **V9 (`1.8K` / `sam-edit` / Longo)** | Ganho V9 vs V8 | Peak VRAM / GTT |
+|---|---:|---|---|---|---|---:|
+| **`32K` (`c=4416, gtt=5000`)** | **40/40** | VRAM | `315.43 / 77.17`<br>`6.2K`: `290.69 / 37.32` | **`322.20 / 100.48 t/s`**<br>`sam-edit`: **`80.04 t/s`** (`100%` acc)<br>`6.2K`: `267.56 / 38.45 t/s` | **`+30.2% TG` (1.8K)**<br>**`+3.0% TG` (6.2K)** | `7.35 / 4.99 GiB` |
+| **`64K` (`c=3840, gtt=5400`)** | **40/40** | VRAM | `315.19 / 70.53`<br>`27K`: `279.62 / 37.84` | **`319.78 / 91.23 t/s`**<br>`sam-edit`: **`72.59 t/s`** (`100%` acc)<br>`27K`: `272.01 / 33.36 t/s` | **`+29.3% TG` (1.8K)** | `7.15 / 5.59 GiB` |
+| **`128K Hero` (`c=4096, gtt=5200`)** | **40/40** | **`KV_GTT=-1`** | `316.67 / 73.61`<br>`sam-edit`: `57.60`<br>`27K`: `272.94 / 41.35`<br>`81K`: `252.96 / 47.41` | **`320.58 / 96.00 t/s`**<br>`sam-edit`: **`75.80 t/s`** (`100%` acc)<br>`6.2K`: `292.06 / 35.93 t/s`<br>`27K`: `275.72 / 40.72 t/s`<br>**`81K`: `255.83 / 59.33 t/s`** | **`+30.4% TG` (1.8K)**<br>**`+31.6% TG` (sam-edit)**<br>**`+25.1% TG` @ 81K (`5.82×` vs v7!)** | **`7.541 / 6.178 GiB`** *(poll contínuo 0.5s)* |
+| **`192K` (`c=3584, gtt=5500`)** | **40/40 + GPU MTP** | **`KV_GTT=-1`** | `314.07 / 67.13`<br>`6.2K`: `288.92 / 33.61` | **`318.18 / 86.40 t/s`**<br>`sam-edit`: **`69.50 t/s`** (`100%` acc)<br>`6.2K`: `276.35 / 35.09 t/s` | **`+28.7% TG` (1.8K)**<br>**`+4.4% TG` (6.2K)** | `7.01 / 7.13 GiB` |
+| **`256K` (`c=3328, gtt=4200`)** | **29/40** | **`KV_GTT=8`** | `289.13 / 53.64`<br>`6.2K`: `261.45 / 29.49` | **`294.22 / 71.68 t/s`**<br>`sam-edit`: **`61.55 t/s`** (`100%` acc)<br>`6.2K`: `253.86 / 31.18 t/s` | **`+33.6% TG` (1.8K)**<br>**`+5.7% TG` (6.2K)** | `6.96 / 6.17 GiB` |
+
+*(Hashes determinísticos `SHA256` 100% idênticos entre todos os 5 perfis e idênticos à v8: `mix-warm`: `01bd38d36ba8fbd2`, `mix-meas`: `0f71ce7a738e936c`, `sam-edit`: `babb0a768304740b`, `long4k`: `2342109dac44a604`, `full27k`: `90fc33d1db59e4bf`, `long80k`: `d93850a80095c658`.)*
+
+### 2. Arquitetura dos Sprints da v9
+1. **Auditoria `GGML_VK_PERF_LOGGER=1` (Step 0):** Mapeou o verify step de `66.02 ms` (+ `10.13 ms` MTP `blk.40`): MoE `MUL_MAT_ID` (`27.34 ms` / `41.4%`), Dense `MUL_MAT` (`19.26 ms` / `29.2%`), **Micro-Ops (`10.98 ms` / `16.6%` — maior que `lm_head`!)**, `LM_HEAD + SAMPLER` (`4.17 ms` / `6.3%`), `FLASH_ATTN` (`2.68 ms` / `4.1%`) e `GDN` (`1.60 ms` / `2.4%`).
+2. **Sprint 1 (HERO) — `O(1)` Online Suffix Automaton (SAM) Hybrid Speculation (`EMBER_SAM_DRAFT=1`):**
+   - Implementado `common_speculative_impl_ember_sam` em `common/speculative.cpp` encadeado antes de `draft-mtp` (`36 B/estado`, propagação de recência dual `last_pos`/`prev_pos` até 16 suffix links, janela capada em `131.072` tokens = `~9 MiB` RAM host, **`0 MiB` VRAM**).
+   - Em trechos verbatim / edição de código / diffs / JSON / XML (`match_len >= 6` greedy, `>= 8` estocástico), gera até `n_max` (`6`) tokens em `< 0.015 ms` (`1.97 ms` no total para 159 chamadas!), pulando integralmente os 6 forward passes sequenciais do `blk.40` MTP (`~8.2 ms` economizados/round). Ganho isolado em A/B: **`+25.9%`** em `sam-edit` (`57.60 -> 72.53 t/s`, `437/437` = 100% aceitos) e **`+23.7%`** em `mix-meas2` (`72.36 -> 89.51 t/s`).
+3. **Sprint 2 — Persistent Warm Expert Profile (`EMBER_MOE_WARM_PROFILE`) & Tail-Prompt Warm-Start (`EMBER_MOE_PROMPT_SEED`):**
+   - **2A (`EMBER_MOE_WARM_PROFILE`):** Salva atomicamente (`.tmp` + `rename` a cada 64 steps e no encerramento) um perfil de `40 KiB` (`41 × 256` floats) com frequências históricas dos experts em `src/llama-moe-cache.cpp`. No startup, posiciona os `n_hot` experts mais quentes de cada camada diretamente na VRAM (1 DMA contíguo/tensor, `0.0s` de overhead) com priors CRF limitados (`prior_cap=2.0`) para adaptação rápida a novos domínios. Elevou `mix-warm` de `33.92 -> 57.78 t/s` (**`+70.3%`** vs v8), `mix-meas1` de `59.06 -> 76.27 t/s` e hit rate de VRAM de `88.45% -> 89.69–90.95%`.
+   - **2B (`EMBER_MOE_PROMPT_SEED=1`, opt-in):** Captura os últimos `128` tokens do prefill em um ring de `320 KiB` na VRAM (`sel_log_pf_dev`) com admissão por reuso (`hits >= 3`, `max_swaps=4/camada`) para cold starts sem perfil prévio (`+10.7%` cold-start `mix-warm`, `90.00%` hit rate).
+4. **Sprint 3 — 8-Thread/Row `BM=32` `Q5_K` Rocket `lm_head` (`mul_mat_vec_q5_k_bk256_bm32.comp`):**
+   - Reescrito o kernel `Q5_K BK=256 BM=32` de 16 threads/linha × 2 linhas/thread (alto uso de VGPR + conflitos de banco LDS) para **8 threads/linha × 1 linha/thread (`BM=32`)**, espelhando o layout do `iq4_xs_bk256`: `s_b[NUM_COLS][264]` com stride `33` (`0` bank conflicts), loads coalesced `uint32_t` de `qs`/`qh`/`scales`, e `subgroupClusteredAdd(32)` pré-calculando `s_bsum[NUM_COLS][8]` uma única vez por workgroup (`0` somas de min no loop interno).
+   - Acelerou `lm_head` (`q5_K m=248320, n=7, k=2048`) de `4.79 ms` (`1.487 GFLOP/s`) para **`3.25 ms` (`2.191,85 GFLOP/s`, `+47.4%` mais rápido!)**, impulsionando `mix-meas2` para **`94.84–96.00 t/s`** com **`0.0000%` Δ PPL**.
+   - *(Experimento rejeitado: `EMBER_VK_BK256_Q8_MIN_M=256` em `q8_0 hc_down` lançou apenas 9 WGs e regrediu `32 -> 85 us` — descartado imediatamente.)*
+5. **Sprint 4 — Micro-Op Fusion (`EMBER_VK_MULTI_ADD=1`, `EMBER_VK_HC_POST_FUSE=1`) & Closed-Form Adaptive MTP Cost Model (`EMBER_MTP_COST_MODEL=1`):**
+   - **`EMBER_VK_MULTI_ADD=1` (`ggml-vulkan.cpp`):** Desbloqueou `multi_add_f32` (100% FP32!) na Polaris10 — que era bloqueado por uma checagem indevida de `shaderRoundingModeRTEFloat16` apesar de a RX 590 suportar `maxPushConstantsSize = 256 >= 212`. Reduziu `403 ADD` (`1.78 ms`) para `104 ADD + 51 MULTI_ADD` (`0.87 ms`, **`-0.91 ms/step`**, `-248` dispatches).
+   - **`EMBER_VK_HC_POST_FUSE=1` (`ggml-vulkan-types.h`, `ggml-vulkan.cpp`):** Adicionou o padrão de 3 ops `hc_post_gate3_pattern` (`{SIGMOID, SCALE, DSV4_HC_POST}`) correspondente ao `scale(1/hc)` hoisted do Qwen4, reutilizando `dsv4_hc_post.comp` em `80/80` camadas (**`-0.49 ms/step`**, `-160` dispatches; total **`-408` dispatches/step** sem novos shaders).
+   - **`EMBER_MTP_COST_MODEL=1` (`common/speculative.cpp`):** EMAs condicionais por posição (`sigma[0..7]`) + telemetria ao vivo de `D_step_ms` e `V(v+1)` maximizando `E[a(v)+1] / (D(v) + V(v+1))` (`raw_p >= 0.30`, `verify_per_tok_ms = 3.8 ms`), elevando `long4k` de `34.93 -> 38.03 t/s` (`+8.9%`) e `81K` para **`59.33 t/s`**.
+6. **Nota de Viabilidade (Sprint 5 — `DFlash2` & Disk Prefix Cache):**
+   - `DFlash2` (`5` camadas paralelas ~`500–800 MiB` em Q4_K) excederia os `214 MiB` de folga de VRAM em `128K / 81K` (`7.541 / 7.750 GiB`) sem cortar `--moe-cache-mib` em `512–768 MiB` — mantido fora do perfil 128K para preservar a invariante de `0` spill com `40/40` zero-sync. Persistência de prefixos em disco continua suportada nativamente via `--slot-save-path` apontando para `/mnt/windows-d/` (opt-in, preservando o espaço livre de `/dev/sdb3`).
+
+### 3. Quality Gates de Perplexidade & Gramática V9
+- **`Ora-2.6bpw` KV `Q8_0/Q4_0` (`-c 512`, 8 chunks):** **`4.8816 ± 0.23897`** (**`0.0000%` Δ PPL**)
+- **`Ora-2.6bpw` KV `Q4_0/Q4_0` (`-c 512`, 8 chunks):** **`4.8716 ± 0.23875`** (**`0.0000%` Δ PPL**)
+- **`Ora-2.6bpw` Long-Context (`-c 8192`, 2 chunks, `-ub 1024`, `DIRECT_SPARSE=1`, `LI_OPT=1`, `MULTI_ADD=1`, `HC_POST_FUSE=1`):** **`3.7535 ± 0.09015`** (`<= 3.7574` PASS; **`32.86 s/pass`** vs `35.26 s/pass` na v8 — **`+7.3%` mais rápido!**)
+- **Regressão Gramática & Tool-Calling (3/3 PASS):** `json_schema` estrito (`top_k=5`), `tool_calls` XML + `<think>` (`run_shell` válido), e stress contraditório `top_k=1` (`0` crashes).
+
+### 4. Artefatos & Checkpoint Imutável v9
+- `~/qwen4-ember-lab/checkpoint-turbo-v9/` (**`66` arquivos verificados `OK` via `sha256sum -c SHA256SUMS`**, binários, shaders, launchers, `warm-profile-v9-ora.bin` e `qwen4-polaris-turbo-v9.patch` de `13.595` linhas / `682.082` bytes validado com `git apply --check` sobre `0a59041a`).
+- Repositório local sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/run-qwen4-turbo-{32,64,128,192,256}k.sh`, `benchmarks/bench-v4.py`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`.

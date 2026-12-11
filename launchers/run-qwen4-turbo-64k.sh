@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Qwen4-35B-A3B Polaris Quasar v8 Launcher (64K) — Ora-2.6bpw default
+# Qwen4-35B-A3B Polaris Quasar v9 Launcher (64K) — Ora-2.6bpw default
 # OpenAI-compatible API via llama-server (RX 590 8GB + i7-7700 + 16GB DDR4)
 # Override any option via env vars:
 #   HOST, PORT, MODEL, PLE, MTP_DRAFT (default 6, adaptive 2/3/5/6), MTP_PMIN (default 0.5),
 #   GPU_MTP (default 1), KV_QUALITY=0|1, HYBRID_GTT=1|0, FUSE_SWIGLU=1|0,
 #   KV_GTT (default 0), EXPDEC_MIN_N (default 9), EXPDEC_MAX_N (default 512),
 #   SPARSE_PREFILL (default 1), DIRECT_SPARSE (default 1), LI_OPT (default 1),
-#   ADAPTIVE_MTP (default 1), PRESENCE_PENALTY (default 0.35), REPEAT_LAST_N (default 256),
+#   ADAPTIVE_MTP (default 1), MTP_COST_MODEL (default 1), SAM_DRAFT (default 1),
+#   WARM_PROFILE (default $LAB/warm-profile-v9-ora.bin), MULTI_ADD (default 1), HC_POST_FUSE (default 1),
+#   PRESENCE_PENALTY (default 0.35), REPEAT_LAST_N (default 256),
 #   CACHE_RAM (default 4096 MiB), UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
 
 LAB="$HOME/qwen4-ember-lab"
@@ -24,6 +26,11 @@ THREADS="${THREADS:-4}"
 MTP_DRAFT="${MTP_DRAFT:-6}"
 MTP_PMIN="${MTP_PMIN:-0.5}"
 ADAPTIVE_MTP="${ADAPTIVE_MTP:-1}"
+MTP_COST_MODEL="${MTP_COST_MODEL:-1}"
+SAM_DRAFT="${SAM_DRAFT:-1}"
+WARM_PROFILE="${WARM_PROFILE:-$LAB/warm-profile-v9-ora.bin}"
+MULTI_ADD="${MULTI_ADD:-1}"
+HC_POST_FUSE="${HC_POST_FUSE:-1}"
 PRESENCE_PENALTY="${PRESENCE_PENALTY:-0.35}"
 REPEAT_LAST_N="${REPEAT_LAST_N:-256}"
 DIRECT_SPARSE="${DIRECT_SPARSE:-1}"
@@ -105,14 +112,19 @@ export EMBER_VK_LI_OPT="$LI_OPT"
 export EMBER_ADAPTIVE_MTP="$ADAPTIVE_MTP"
 export EMBER_GPU_PENALTIES_MTP="${EMBER_GPU_PENALTIES_MTP:-1}"
 export EMBER_VK_BK256_MAX_N="${EMBER_VK_BK256_MAX_N:-32}"
+export EMBER_SAM_DRAFT="$SAM_DRAFT"
+export EMBER_MTP_COST_MODEL="$MTP_COST_MODEL"
+export EMBER_MOE_WARM_PROFILE="$WARM_PROFILE"
+export EMBER_VK_MULTI_ADD="$MULTI_ADD"
+export EMBER_VK_HC_POST_FUSE="$HC_POST_FUSE"
 
 OT_SPEC='token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 if [[ "$GPU_MTP" == "1" ]]; then
     OT_SPEC='blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 fi
 
-echo "Starting Qwen4-35B-A3B Polaris Quasar v8 (64K) on http://$HOST:$PORT"
-echo "  model=$(basename "$MODEL") | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | gpu_mtp=$GPU_MTP | direct_sparse=$DIRECT_SPARSE | li_opt=$LI_OPT | adaptive_mtp=$ADAPTIVE_MTP (cap=$MTP_DRAFT) | pp=$PRESENCE_PENALTY/$REPEAT_LAST_N"
+echo "Starting Qwen4-35B-A3B Polaris Quasar v9 (64K) on http://$HOST:$PORT"
+echo "  model=$(basename "$MODEL") | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | gpu_mtp=$GPU_MTP | direct_sparse=$DIRECT_SPARSE | li_opt=$LI_OPT | sam=$SAM_DRAFT | cost_model=$MTP_COST_MODEL (cap=$MTP_DRAFT) | multi_add=$MULTI_ADD | hc_post_fuse=$HC_POST_FUSE | pp=$PRESENCE_PENALTY/$REPEAT_LAST_N"
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \
