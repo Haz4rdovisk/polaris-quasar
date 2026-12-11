@@ -149,5 +149,22 @@ Using measured RX 590 effective VRAM BW (`~200 GB/s`), PCIe GTT direct-read BW (
 - **Warm expert profile:** `~/qwen4-ember-lab/warm-profile-v9-ora.bin` (`42 KiB`).
 - **Benchmark harness:** `~/qwen4-ember-lab/bench-v4.py` (`mix`, `sam`, `code`, `long4k`, `full27k`, `long80k`).
 - **PPL corpus:** `~/qwen4-ember-lab/ember/benchmarks/corpus/ppl_qwen4.txt`.
-- **Local git repo:** `C:\Users\Pc_Lu\.Dev-projects\Qwen4-35b-a3b` (`origin/main` at `d6216b1`).
+- **Local git repo:** `C:\Users\Pc_Lu\.Dev-projects\Qwen4-35b-a3b` (`origin/main` at `13bad40`).
 - **PowerShell 5.1 note:** Never use `&&`/`||` or bash heredocs; pipe remote bash via `@' ... '@ | ssh lucas@100.98.105.22 "tr -d '\r' | bash -s"`.
+
+---
+
+## 5. Addendum — 4h42m Production Endurance & Client Anti-Reread Baseline (2026-12-11)
+
+Extended live soak on `server-v9-128k.log` (`PID 4299`, zero restarts) after adding the isolated OpenCode anti-reread stack:
+
+| Window | Turns | Context Range | Prefill Total / Share | Avg Prefill / Turn | Decode Effective | `>= 8.1K` Output Hits | Peak VRAM / GTT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Pre-opt (T1–T162)** | `162` | `16.8K–118.0K` | `386,903` tok / **`28.1%`** | `2,388` tok (`10.14 s`) | `37.3 t/s` | `2` | `7.596 / 6.485 GiB` |
+| **Post-opt (T163–T322)** | `160` | `1.6K–106.9K` | `295,763` tok / **`18.7%`** | `1,849` tok (`7.64 s`) | `35.5 t/s` (`36–49.5` @ `30–62K`) | `3` | **`7.596 / 6.485 GiB` (0 leak!)** |
+| **Combined 4h42m Soak** | **`322`** | up to `118.0K` | **`682,666` P + `345,771` G (`1.03M` tok)** | — | **0 crashes / 0 OOM** | **`5` (`1.6%`)** | **Flat `7.596 GiB` @ 4h42m** |
+
+### Concrete Additions for V10
+1. **Zero-leak stability confirmed:** `VRAM` stayed pinned at `7.596 GiB` (`8,155,893,760 B`) across `4h42m` and `> 1.03M` tokens. The dominant remaining engine bottleneck is unchanged: **`pp2K–pp16K` prefill (`~242 t/s`)** when compaction or hot-reload invalidates KV prefix (e.g., `13,547` tok = `52.4 s`).
+2. **Server-side soft `<think>` guardrail (Sprint 5 / QoL candidate):** `5 / 322` turns hit OpenCode's `output: 8192` cap inside `<think>` during multi-file 3D geometry planning, aborting before emitting tool calls. Evaluate `llama-server --reasoning-budget` (or clean soft `</think>` closure around `2000–2500` tokens) in V10 so runaway thinking closes cleanly and still emits the tool call instead of truncating on `length` (verify Gate 5 tool-calling 3/3 PASS).
+3. **Isolated OpenCode client baseline (keep untouched for reproducible V10 A/B):** `C:\Users\Pc_Lu\.config\opencode\opencode.json` uses isolated `codebase-memory-mcp v0.13.0` (`codemode: false`, `--ui=false`), `polaris-quasar-efficiency.md`, `tool_output: { max_lines: 250, max_bytes: 12288 }`, and `compaction: { auto: true, keep: { tokens: 12000 }, buffer: 32768 }` — cutting real-world prefill wall-time share by **-33% (`28.1% -> 18.7%`)** and capping peak context below `107K`.
