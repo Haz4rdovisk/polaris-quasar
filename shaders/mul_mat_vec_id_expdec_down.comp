@@ -1,0 +1,217 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+#include "types.glsl"
+
+#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1u
+
+// EXPDEC_DOWN_TYPE: 0 = IQ2_XXS, 1 = IQ2_XS, 2 = IQ2_S
+#if EXPDEC_DOWN_TYPE == 0
+  shared uvec2 s_iq2xxs_grid[256];
+  layout (binding = 0) readonly buffer A       { block_iq2_xxs          data_a[]; };
+  layout (binding = 0) readonly buffer A_P16   { block_iq2_xxs_packed16 data_a_p16[]; };
+  layout (binding = 6) readonly buffer A_C     { block_iq2_xxs          data_a_c[]; };
+  layout (binding = 6) readonly buffer A_C_P16 { block_iq2_xxs_packed16 data_a_c_p16[]; };
+#elif EXPDEC_DOWN_TYPE == 1
+  shared uvec2 s_iq2xs_grid[512];
+  layout (binding = 0) readonly buffer A       { block_iq2_xs           data_a[]; };
+  layout (binding = 6) readonly buffer A_C     { block_iq2_xs           data_a_c[]; };
+#else
+  shared uvec2 s_iq2s_grid[1024];
+  layout (binding = 0) readonly buffer A       { block_iq2_s            data_a[]; };
+  layout (binding = 0) readonly buffer A_P16   { block_iq2_s_packed16   data_a_p16[]; };
+  layout (binding = 6) readonly buffer A_C     { block_iq2_s            data_a_c[]; };
+  layout (binding = 6) readonly buffer A_C_P16 { block_iq2_s_packed16   data_a_c_p16[]; };
+#endif
+
+layout (binding = 1) readonly  buffer B       { float data_b[]; };
+layout (binding = 2) writeonly buffer D       { float data_d[]; };
+layout (binding = 3) readonly  buffer Fuse0   { float data_fuse0[]; };
+layout (binding = 4) readonly  buffer Fuse1   { float data_fuse1[]; };
+layout (binding = 5) readonly  buffer IDS_MAP { uint  data_ids_map[]; };
+layout (binding = IQ_GRID_BINDING) readonly buffer IQGridExp { uvec2 iq_grid_exp[]; };
+
+layout (push_constant) uniform parameter {
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+    uint fusion_flags;
+    uint nei0;
+    uint ne11;
+    uint row_ids_offset;
+    uint nbi1;
+} p;
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define EXPDEC_BN 4u
+shared float s_b[EXPDEC_BN][264];
+
+float dot8_lds(uint j, uint sb, uvec2 grid, uint sg) {
+    vec4 g0 = vec4(unpack8(grid.x));
+    vec4 g1 = vec4(unpack8(grid.y));
+    return fma(s_b[j][sb + 0u], (sg &   1u) != 0u ? -g0.x : g0.x,
+           fma(s_b[j][sb + 1u], (sg &   2u) != 0u ? -g0.y : g0.y,
+           fma(s_b[j][sb + 2u], (sg &   4u) != 0u ? -g0.z : g0.z,
+           fma(s_b[j][sb + 3u], (sg &   8u) != 0u ? -g0.w : g0.w,
+           fma(s_b[j][sb + 4u], (sg &  16u) != 0u ? -g1.x : g1.x,
+           fma(s_b[j][sb + 5u], (sg &  32u) != 0u ? -g1.y : g1.y,
+           fma(s_b[j][sb + 6u], (sg &  64u) != 0u ? -g1.z : g1.z,
+               s_b[j][sb + 7u] * ((sg & 128u) != 0u ? -g1.w : g1.w))))))));
+}
+
+void main() {
+    const uint tile_idx = gl_WorkGroupID.y;
+    const uint total_tiles = data_ids_map[0];
+    if (tile_idx >= total_tiles) {
+        return;
+    }
+
+    const uint expert_word = data_ids_map[1u + 2u * tile_idx];
+    const uint n_valid     = data_ids_map[1u + 2u * tile_idx + 1u];
+    if (n_valid == 0u) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+#if EXPDEC_DOWN_TYPE == 0
+    s_iq2xxs_grid[tid] = iq_grid_exp[IQ2XXS_GRID_OFFSET / 8u + tid];
+#elif EXPDEC_DOWN_TYPE == 1
+    s_iq2xs_grid[tid]        = iq_grid_exp[IQ2XS_GRID_OFFSET / 8u + tid];
+    s_iq2xs_grid[tid + 256u] = iq_grid_exp[IQ2XS_GRID_OFFSET / 8u + tid + 256u];
+#else
+    s_iq2s_grid[tid]        = iq_grid_exp[IQ2S_GRID_OFFSET / 8u + tid];
+    s_iq2s_grid[tid + 256u] = iq_grid_exp[IQ2S_GRID_OFFSET / 8u + tid + 256u];
+    s_iq2s_grid[tid + 512u] = iq_grid_exp[IQ2S_GRID_OFFSET / 8u + tid + 512u];
+    s_iq2s_grid[tid + 768u] = iq_grid_exp[IQ2S_GRID_OFFSET / 8u + tid + 768u];
+#endif
+
+    const bool is_cold   = (expert_word & 0x80000000u) != 0u;
+    const uint expert_id = expert_word & 0x7FFFFFFFu;
+
+    uint b_off[EXPDEC_BN];
+    uint d_off[EXPDEC_BN];
+    [[unroll]] for (uint j = 0u; j < EXPDEC_BN; ++j) {
+        if (j < n_valid) {
+            const uint packed = data_ids_map[p.row_ids_offset + tile_idx * EXPDEC_BN + j];
+            const uint i1 = packed >> 16;
+            const uint i0 = packed & 0xFFFFu;
+            b_off[j] = (i0 % p.ne11) * p.stride_b + i1 * p.batch_stride_b;
+            d_off[j] = i0 * p.stride_d + i1 * p.batch_stride_d;
+        } else {
+            b_off[j] = 0u;
+            d_off[j] = 0u;
+        }
+    }
+
+    const uint row_local = tid >> 4;
+    const uint itid      = tid & 15u;
+    const uint first_row = 16u * gl_WorkGroupID.x;
+    const uint row       = first_row + row_local;
+    const bool row_valid = row < p.stride_d;
+
+    const uint ib32         = itid >> 1;
+    const uint half32       = itid & 1u;
+    const uint nibble_shift = 4u * half32;
+    const uint s_load_idx   = (tid & 31u) + (tid >> 5) * 33u;
+    const uint sb0          = ib32 * 33u + half32 * 16u;
+
+    const uint num_blocks_per_row = p.ncols / 256u;
+    uint ibi = expert_id * (p.batch_stride_a / 256u) + row * num_blocks_per_row;
+
+    float acc[EXPDEC_BN];
+    [[unroll]] for (uint j = 0u; j < EXPDEC_BN; ++j) {
+        acc[j] = 0.0f;
+    }
+
+    for (uint ib = 0u; ib < num_blocks_per_row; ++ib) {
+        const uint k_off = ib * 256u + tid;
+        s_b[0][s_load_idx] = data_b[b_off[0] + k_off];
+        if (n_valid > 1u) {
+            s_b[1][s_load_idx] = data_b[b_off[1] + k_off];
+            if (n_valid > 2u) {
+                s_b[2][s_load_idx] = data_b[b_off[2] + k_off];
+                if (n_valid > 3u) {
+                    s_b[3][s_load_idx] = data_b[b_off[3] + k_off];
+                }
+            }
+        }
+        barrier();
+
+        if (row_valid) {
+            float db;
+            uvec2 g0, g1;
+            uint sg0, sg1;
+#if EXPDEC_DOWN_TYPE == 0
+            const float d = is_cold ? float(data_a_c[ibi].d) : float(data_a[ibi].d);
+            const uint ss = is_cold
+                ? pack32(u16vec2(data_a_c_p16[ibi].qs[4u * ib32 + 2u], data_a_c_p16[ibi].qs[4u * ib32 + 3u]))
+                : pack32(u16vec2(data_a_p16[ibi].qs[4u * ib32 + 2u],   data_a_p16[ibi].qs[4u * ib32 + 3u]));
+            db = d * 0.25f * (0.5f + float(ss >> 28));
+            const uint q0 = is_cold ? data_a_c[ibi].qs[8u * ib32 + 2u * half32 + 0u] : data_a[ibi].qs[8u * ib32 + 2u * half32 + 0u];
+            const uint q1 = is_cold ? data_a_c[ibi].qs[8u * ib32 + 2u * half32 + 1u] : data_a[ibi].qs[8u * ib32 + 2u * half32 + 1u];
+            g0 = s_iq2xxs_grid[q0];
+            g1 = s_iq2xxs_grid[q1];
+            const uint s0_7 = bitfieldExtract(ss, 7 * int(2u * half32 + 0u), 7);
+            const uint s1_7 = bitfieldExtract(ss, 7 * int(2u * half32 + 1u), 7);
+            sg0 = s0_7 | ((bitCount(s0_7) & 1u) << 7);
+            sg1 = s1_7 | ((bitCount(s1_7) & 1u) << 7);
+#elif EXPDEC_DOWN_TYPE == 1
+            const float d = is_cold ? float(data_a_c[ibi].d) : float(data_a[ibi].d);
+            const uint sc = ((is_cold ? data_a_c[ibi].scales[ib32] : data_a[ibi].scales[ib32]) >> nibble_shift) & 0xFu;
+            db = d * (0.125f + float(sc) * 0.25f);
+            const uint q0 = is_cold ? data_a_c[ibi].qs[2u * itid + 0u] : data_a[ibi].qs[2u * itid + 0u];
+            const uint q1 = is_cold ? data_a_c[ibi].qs[2u * itid + 1u] : data_a[ibi].qs[2u * itid + 1u];
+            g0 = s_iq2xs_grid[q0 & 511u];
+            g1 = s_iq2xs_grid[q1 & 511u];
+            const uint s0_7 = q0 >> 9;
+            const uint s1_7 = q1 >> 9;
+            sg0 = s0_7 | ((bitCount(s0_7) & 1u) << 7);
+            sg1 = s1_7 | ((bitCount(s1_7) & 1u) << 7);
+#else
+            const float d = is_cold ? float(data_a_c[ibi].d) : float(data_a[ibi].d);
+            const uint sc = ((is_cold ? data_a_c[ibi].scales[ib32] : data_a[ibi].scales[ib32]) >> nibble_shift) & 0xFu;
+            db = d * (0.5f + float(sc)) * 0.25f;
+            const uint qh = is_cold ? data_a_c[ibi].qh[ib32] : data_a[ibi].qh[ib32];
+            const u8vec2 qs16 = unpack8(uint32_t(is_cold ? data_a_c_p16[ibi].qs[itid]       : data_a_p16[ibi].qs[itid])).xy;
+            const u8vec2 sg16 = unpack8(uint32_t(is_cold ? data_a_c_p16[ibi].qs[16u + itid] : data_a_p16[ibi].qs[16u + itid])).xy;
+            g0 = s_iq2s_grid[uint(qs16.x) | ((qh << (8u - nibble_shift)) & 0x300u)];
+            g1 = s_iq2s_grid[uint(qs16.y) | ((qh << (6u - nibble_shift)) & 0x300u)];
+            sg0 = uint(sg16.x);
+            sg1 = uint(sg16.y);
+#endif
+            [[unroll]] for (uint j = 0u; j < EXPDEC_BN; ++j) {
+                if (j >= n_valid) break;
+                acc[j] = fma(db, dot8_lds(j, sb0, g0, sg0) + dot8_lds(j, sb0 + 8u, g1, sg1), acc[j]);
+            }
+
+            ibi += 1u;
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint j = 0u; j < EXPDEC_BN; ++j) {
+        acc[j] = subgroupClusteredAdd(acc[j], 16u);
+    }
+
+    if (itid == 0u && row_valid) {
+        [[unroll]] for (uint j = 0u; j < EXPDEC_BN; ++j) {
+            if (j >= n_valid) break;
+            float v = acc[j];
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0u) {
+                v += data_fuse0[expert_id * p.stride_d + row];
+            }
+            data_d[d_off[j] + row] = v;
+        }
+    }
+}

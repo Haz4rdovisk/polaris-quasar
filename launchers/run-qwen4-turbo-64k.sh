@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Qwen4-35B-A3B Polaris Quasar v6 Launcher (64K) — Ora-2.6bpw default
+# Qwen4-35B-A3B Polaris Quasar v7 Launcher (64K) — Ora-2.6bpw default
 # OpenAI-compatible API via llama-server (RX 590 8GB + i7-7700 + 16GB DDR4)
 # Override any option via env vars:
 #   HOST, PORT, MODEL, PLE, MTP_DRAFT (default 5), MTP_PMIN (default 0.5),
 #   GPU_MTP (default 1), KV_QUALITY=0|1, HYBRID_GTT=1|0, FUSE_SWIGLU=1|0,
-#   CACHE_RAM (default 1024 MiB), UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
+#   KV_GTT (default 0), EXPDEC_MIN_N (default 9), EXPDEC_MAX_N (default 512),
+#   SPARSE_PREFILL (default 1), CACHE_RAM (default 2048 MiB), UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
 
 LAB="$HOME/qwen4-ember-lab"
 BIN_DIR="${BIN_DIR:-$LAB/llama.cpp/build/bin}"
@@ -28,18 +29,22 @@ HYBRID_PREFILL="${HYBRID_PREFILL:-1}"
 DRAFT_VOCAB="${DRAFT_VOCAB:-65536}"
 FAST_DRAFT_SAMPLE="${FAST_DRAFT_SAMPLE:-1}"
 BACKEND_SAMPLING="${BACKEND_SAMPLING:-1}"
-CACHE_RAM="${CACHE_RAM:-1024}"
+KV_GTT="${KV_GTT:-0}"
+EXPDEC_MIN_N="${EXPDEC_MIN_N:-9}"
+EXPDEC_MAX_N="${EXPDEC_MAX_N:-512}"
+SPARSE_PREFILL="${SPARSE_PREFILL:-1}"
+CACHE_RAM="${CACHE_RAM:-2048}"
 
 if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-3840}"
-    GTT_MIB="${GTT_MIB:-5200}"
+    CACHE_MIB="${CACHE_MIB:-3584}"
+    GTT_MIB="${GTT_MIB:-5400}"
 else
     CTK="q4_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-4128}"
-    GTT_MIB="${GTT_MIB:-5200}"
+    CACHE_MIB="${CACHE_MIB:-3840}"
+    GTT_MIB="${GTT_MIB:-5400}"
 fi
 
 for f in "$BIN_DIR/llama-server" "$MODEL" "$PLE"; do
@@ -77,7 +82,11 @@ export EMBER_VK_BK256_LDS="${EMBER_VK_BK256_LDS:-2}"
 export EMBER_VK_BK256_Q5K_BM32="${EMBER_VK_BK256_Q5K_BM32:-1}"
 export EMBER_VK_GCN_NARROW_MIN_N="${EMBER_VK_GCN_NARROW_MIN_N:-0}"
 export EMBER_VK_FA_SPARSE_RATIO_DC="${EMBER_VK_FA_SPARSE_RATIO_DC:-2}"
-export EMBER_VK_FA_SPARSE_RATIO_PF="${EMBER_VK_FA_SPARSE_RATIO_PF:-4}"
+export EMBER_VK_FA_SPARSE_RATIO_PF="${EMBER_VK_FA_SPARSE_RATIO_PF:-2}"
+export EMBER_VK_FA_SPARSE_PREFILL="$SPARSE_PREFILL"
+export EMBER_VK_KV_GTT="$KV_GTT"
+export EMBER_VK_EXPDEC_MIN_N="$EXPDEC_MIN_N"
+export EMBER_VK_EXPDEC_MAX_N="$EXPDEC_MAX_N"
 export EMBER_MTP_DRAFT_VOCAB="$DRAFT_VOCAB"
 export EMBER_FAST_DRAFT_SAMPLE="$FAST_DRAFT_SAMPLE"
 export EMBER_DECODE_RESERVE_N="${EMBER_DECODE_RESERVE_N:-8}"
@@ -89,8 +98,8 @@ if [[ "$GPU_MTP" == "1" ]]; then
     OT_SPEC='blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 fi
 
-echo "Starting Qwen4-35B-A3B Polaris Quasar v6 (64K) on http://$HOST:$PORT"
-echo "  model=$(basename "$MODEL") | ctx=$CTX | kv=$CTK/$CTV | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | gpu_mtp=$GPU_MTP | ub=$UB | mtp=$MTP_DRAFT (p_min=$MTP_PMIN, draft_vocab=$DRAFT_VOCAB)"
+echo "Starting Qwen4-35B-A3B Polaris Quasar v7 (64K) on http://$HOST:$PORT"
+echo "  model=$(basename "$MODEL") | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | gpu_mtp=$GPU_MTP | expdec=${EXPDEC_MIN_N}..${EXPDEC_MAX_N} | sparse_pf=$SPARSE_PREFILL | mtp=$MTP_DRAFT (p_min=$MTP_PMIN)"
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \

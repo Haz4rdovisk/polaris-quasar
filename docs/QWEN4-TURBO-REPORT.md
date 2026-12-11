@@ -192,3 +192,46 @@ Na v6, combinamos o quant **`Ora-2.6bpw`** (`oracomputing/Qwen4-35B-A3B-Ora-GGUF
 ### 4. Artefatos & Checkpoint Imutável v6
 - `~/qwen4-ember-lab/checkpoint-turbo-v6/` (`53` arquivos com `SHA256SUMS`, binários, shaders e `qwen4-polaris-turbo-v6.patch` de `538.237` bytes validado com `git apply --check` sobre `0a59041a`).
 - Repositório local sincronizado: `patches/polaris-quasar.patch`, `shaders/` (`39` shaders), `launchers/run-qwen4-turbo-{32,64,128,192,256}k.sh`, `benchmarks/bench-v4.py`, `README.md` e `docs/QWEN4-TURBO-REPORT.md`.
+
+
+---
+
+## Polaris Quasar v7 — Sparse FA Prefill `O(N·2048)`, GPU-Direct `KV_GTT`, 4-Wave `EXPDEC` e Fix de Produção (`Ora-2.6bpw`)
+
+### 1. Resumo Executivo (v7 vs v6)
+Motivada pela auditoria de uma sessão real do OpenCode até `~80K` tokens na v6 e pela revisão técnica de `Niko1221/Strata`, a **Polaris Quasar v7** atacou os 4 gargalos reais de sessões agênticas longas — entregando ganhos massivos em **`128K / 192K / 256K`**, **prefill longo (`27K–128K`)** e **latência de tool-result (`n=9..512`)**, preservando **`0.0000%` Δ PPL**:
+
+| Perfil (`Ora-2.6bpw`) | Zero-Sync | KV (Alocação) | V6 | **V7** | Ganho V7 vs V6 | Peak VRAM |
+|---|---:|---|---:|---:|---:|---:|
+| **`32K MTP5` (`mix-meas2`)** | 40/40 | VRAM | `77.26 / 315.10` | **`77.76 / 315.23 t/s`** | `+0.6% TG` *(novo recorde)* | `7.36 GiB` |
+| **`64K MTP5` (`full27k 27K`)** | 40/40 | VRAM | `213.71 PP / 37.99 TG` | **`263.15 PP / 34.33 TG`** | **`+23.1% PP @ 27K!`** | `7.32 GiB` |
+| **`128K MTP5` (`mix-meas2`)** | **40/40** | **`KV_GTT=-1`** | `60.11 / 315.13` | **`74.32 / 303.55 t/s`** | **`+23.6% TG (+14.21 t/s)!`** | `7.28 GiB` |
+| **`128K MTP5` (`full27k 27K`)** | **40/40** | **`KV_GTT=-1`** | `185.25 PP` *(pré-sparse)* | **`257.53 PP / 34.55 TG`** | **`+39.0% PP (-40.3s)!`** | `7.39 GiB` |
+| **`192K MTP5` (`mix-meas2`)** | **40/40** | **`KV_GTT=-1` + GPU MTP** | `49.74 / 282.40` *(36/40)* | **`64.65 / 302.76 t/s`** | **`+30.0% TG / +7.2% PP!`** | `7.12 GiB` |
+| **`256K MTP5` (`mix-meas2`)** | 29/40 | **`KV_GTT=8`** | `44.00 / 274.36` | **`49.61 / 234.01 t/s`** | **`+12.8% TG!`** | `6.84 GiB` |
+| **Tool-Result Prefill (`n=66..320`)** | 40/40 | `EXPDEC 9..512` | `1401 / 1721 / 2077 / 2461 ms` | **`1114 / 1410 / 1770 / 2225 ms`** | **`+10.6% a +25.7% mais rápido!`** | `7.28 GiB` |
+
+### 2. Arquitetura dos Sprints da v7
+1. **Sprint 1 — GPU-Direct GTT KV Cache (`Vulkan0_GTT` + `EMBER_VK_KV_GTT`):**
+   - Novo tipo de buffer `Vulkan0_GTT` (`ggml-vulkan-buffers.cpp`, `src/llama-kv-cache.cpp`) que move apenas camadas QSA K/V (`!is_indexer && !is_mla`) para GTT mantendo o `K_idx` denso na VRAM.
+   - Profiling `GGML_VK_PERF_LOGGER=1` comprovou que `FLASH_ATTN_EXT` lendo Q4_0 direto da GTT custa apenas **`+0.26 ms/step`** (`2.68 ms` vs `2.42 ms` na VRAM), liberando `1.41–2.16 GiB` de VRAM para experts MoE (`128K`: `c=3072 -> 4352`, `192K`: `c=2560/gpu_mtp=0 -> c=3840/gpu_mtp=1` com `40/40` zero-sync!).
+2. **Sprint 2 — Hybrid `EXPDEC` 4-Wave Grouped MoE (`EMBER_VK_EXPDEC_MIN_N=9`, `_MAX_N=512`):**
+   - Novos shaders `mul_mat_vec_id_expdec_swiglu.comp` (6 variantes, `40/40` layers, `VGPR=64`, `4 W/SIMD`, `0 spills`) e `mul_mat_vec_id_expdec_down.comp` (3 variantes, `VGPR=48`, `5 W/SIMD`, `0 spills`) com `EXPDEC_BN=4` e LDS-B cooperativo sobre tiles agrupados por expert.
+   - Elimina o desperdício de >93% das lanes do `mul_mm_id` 64×64 em prefills curtos/médios (`n=9..512`), mantendo o caminho direto 4W da V6 em `n=1..8` (zero regressão no decode) e `mul_mm_id` em `n=1024`.
+3. **Sprint 3 — Sparse Flash Attention Prefill `O(N·2048)` (`EMBER_VK_FA_SPARSE_PREFILL=1`, `_RATIO_PF=2`):**
+   - Profiling de `full27k` expôs `FLASH_ATTN_EXT` consumindo **`~60 segundos` (>40% do prefill 27K e >70% em 80K!)** porque o `ggml-vulkan.cpp` restringia `gqa_ratio = 8` + `use_sparse = true` a `N <= 8`.
+   - Habilitar `gqa_ratio = 8` + `use_sparse` durante o prefill para QSA (`n_kv_max > 0`, `KV >= 2 * n_kv_max`) derrubou a complexidade de `O(N²)` para **`O(N·2048)` constante**, acelerando `128K full27k` de **`185.25 -> 257.53 t/s` (`+39.0%`, `-40.3s`)** e `64K full27k` de **`213.71 -> 263.15 t/s` (`+23.1%`)**, com trava `dequant_kv_sz <= 128 MiB` em GCN para impedir pico de VRAM em `100K–192K`.
+   - *(Experimento rejeitado empiricamente: `-ub 2048` piorou `full27k` de `213.71 -> 207.82 PP` e `37.99 -> 33.66 TG` pelo scratch extra de ~450 MiB — descartado.)*
+4. **Fix de Borda em Produção (`common/sampling.cpp`) + `--cache-ram 2048`:**
+   - Corrigido o crash `common/sampling.cpp:774: GGML_ASSERT(cur_p.selected != -1)` observado ao vivo no OpenCode (~80K tokens) quando GPU `top_k=20` + gramática XML de tools rejeitava 100% dos 20 candidatos. Agora seleciona fallback garantidamente válido na gramática, ativa `grammar_force_cpu = true` para o restante do turno e encerra loops de verificação com segurança (validado com teste automatizado forçando rejeição 100% do top-5).
+   - `--cache-ram` elevado para `2048 MiB` (`32K/64K/128K`) e `1024 MiB` (`192K/256K`).
+
+### 3. Quality Gates de Perplexidade V7
+- **`Ora-2.6bpw` KV `Q8_0/Q4_0` (`-c 512`, 8 chunks):** **`4.8816 ± 0.23897`** (`0.0000%` Δ PPL)
+- **`Ora-2.6bpw` KV `Q4_0/Q4_0` (`-c 512`, 8 chunks):** **`4.8716 ± 0.23875`** (`0.0000%` Δ PPL)
+- **`Ora-2.6bpw` `KV_GTT=-1` + `EXPDEC` (`-c 512`, 8 chunks):** **`4.8716 ± 0.23875`** (`0.0000%` Δ PPL)
+- **`Ora-2.6bpw` Long-Context (`-c 8192`, 2 chunks, `-ub 1024`):** `SPARSE_PREFILL=1`: **`3.7533 ± 0.09016`** vs `SPARSE_PREFILL=0`: `3.7574 ± 0.09025` (**`-0.11%`, sem degradação**)
+
+### 4. Artefatos & Checkpoint Imutável v7
+- `~/qwen4-ember-lab/checkpoint-turbo-v7/` (`44` arquivos com `SHA256SUMS`, binários, shaders e `qwen4-polaris-turbo-v7.patch` de `11.596` linhas validado com `git apply --check` sobre `0a59041a`).
+- Repositório local sincronizado e publicado em `origin/main`.
