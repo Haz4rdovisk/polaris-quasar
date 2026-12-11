@@ -1,0 +1,211 @@
+#version 450
+
+// Polaris Quasar V8 optimized FP32 prefill lightning indexer (n_tokens >= 16):
+// Tile: BK=32 keys x BT=64 tokens, WG_SIZE=256 (16x16 threads, each owning 2 keys x 4 tokens).
+// Streams D=128 in 4 chunks of 32 floats -> 13.5 KiB LDS (vs 37.4 KiB) -> 4 waves/SIMD on Polaris10,
+// 8x fewer K global reads vs BT=8, 2x higher FMA/LDS ratio, and vec4 global loads.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#define BINDING_IDX_K 0u
+
+#include "types.glsl"
+#include "fa_types.glsl"
+#define FaTypeV GGML_TYPE_F32
+
+layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
+layout(constant_id = 1) const uint FaBlockBytesK = 4;
+
+#include "flash_attn_dequant.glsl"
+
+#define HEAD_SIZE 128u
+#define WG_SIZE   256u
+#define BK        32u
+#define BT        64u
+#define D_CHUNK   32u
+#define D_CHUNK4  8u
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf   { float q[]; };
+layout(binding = 0) readonly buffer QBufV4 { vec4  qv4[]; };
+layout(binding = 1) readonly buffer KBufF16 { uint16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF32 { float    k_f32[]; };
+layout(binding = 1) readonly buffer KBufV4  { vec4     k_v4[]; };
+layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { uint16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+// 32 * 9 * 16 = 4608 B + 64 * 9 * 16 = 9216 B + 4 * 64 * 4 = 1024 B = 14848 B (~14.5 KiB -> 4 WGs/CU!)
+shared vec4  k_tile[BK][D_CHUNK4 + 1u];
+shared vec4  q_tile[BT][D_CHUNK4 + 1u];
+shared float w_tile[4][BT];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik0 = gl_WorkGroupID.x * BK;
+    const uint t0  = gl_WorkGroupID.y * BT;
+    const uint s   = gl_WorkGroupID.z;
+
+    if (fa_type_needs_shmem(FaTypeK)) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+    const uint k_block_elems = fa_block_elems(FaTypeK);
+    const uint k_elem_bytes  = FaBlockBytesK / k_block_elems;
+    const bool k_f32_aligned = (FaTypeK == GGML_TYPE_F32) && ((k_nb2 & 15u) == 0u) && ((k_nb3 & 15u) == 0u);
+    const bool q_v4_aligned  = ((q_nb1 & 3u) == 0u) && ((q_nb2 & 3u) == 0u) && ((q_nb3 & 3u) == 0u);
+
+    // 16 threads across K (2 keys/thread: kl0, kl0+16), 16 threads across T (4 tokens/thread: tl0..tl0+3)
+    const uint kl_id = tid & 15u;
+    const uint tl_id = tid >> 4u;
+    const uint kl0 = kl_id;
+    const uint kl1 = kl_id + 16u;
+    const uint tl0 = tl_id * 4u;
+
+    float score[2][4];
+    [[unroll]] for (uint a = 0u; a < 2u; ++a) {
+        [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+            score[a][b] = 0.0;
+        }
+    }
+
+    // Process 4 heads per outer pass (Qwen4exp has n_heads=4 -> 1 single pass, K read only ONCE!)
+    for (uint h0 = 0u; h0 < n_heads; h0 += 4u) {
+        const uint h_cnt = min(4u, n_heads - h0);
+
+        // Stage weights for [h0..h0+h_cnt-1, t0..t0+BT-1]
+        if (tid < 4u * BT) {
+            const uint hd = tid / BT;
+            const uint rt = tid % BT;
+            const uint t  = t0 + rt;
+            w_tile[hd][rt] = (hd < h_cnt && t < n_tokens) ? weights[(h0 + hd) + t * w_nb1 + s * w_nb3] : 0.0;
+        }
+
+        float qk[4][2][4];
+        [[unroll]] for (uint hd = 0u; hd < 4u; ++hd) {
+            [[unroll]] for (uint a = 0u; a < 2u; ++a) {
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    qk[hd][a][b] = 0.0;
+                }
+            }
+        }
+
+        // Stream D=128 in 4 chunks of 32 floats (8 vec4s)
+        for (uint d_blk = 0u; d_blk < HEAD_SIZE / D_CHUNK; ++d_blk) {
+            const uint c4_base = d_blk * D_CHUNK4;
+
+            // Load k_tile[32][8] (256 vec4s = exact 1 per thread!)
+            {
+                const uint r  = tid >> 3u;
+                const uint c4 = tid & 7u;
+                vec4 v = vec4(0.0);
+                if (ik0 + r < n_kv) {
+                    const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+                    if (k_f32_aligned) {
+                        v = k_v4[(k_offset >> 4u) + c4_base + c4];
+                    } else {
+                        const uint gc4 = c4_base + c4;
+                        const uint e = k_offset / k_elem_bytes + gc4 * 4u;
+                        if (FaTypeK == GGML_TYPE_F16) {
+                            v = vec4(unpackHalf2x16(uint(k_f16[e]) | (uint(k_f16[e + 1u]) << 16u)),
+                                     unpackHalf2x16(uint(k_f16[e + 2u]) | (uint(k_f16[e + 3u]) << 16u)));
+                        } else if (FaTypeK == GGML_TYPE_F32) {
+                            v = vec4(k_f32[e], k_f32[e + 1u], k_f32[e + 2u], k_f32[e + 3u]);
+                        } else if (FaTypeK == GGML_TYPE_BF16) {
+                            v = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1u], k_bf16[e + 2u], k_bf16[e + 3u]));
+                        } else {
+                            v = dequantize4((gc4 * 4u) / k_block_elems, (gc4 * 4u) % k_block_elems, k_offset / FaBlockBytesK, BINDING_IDX_K);
+                        }
+                    }
+                }
+                k_tile[r][c4] = v;
+            }
+
+            // For each head in this group of 4, load q_tile[64][8] and accumulate 2x4 outer product
+            for (uint hd = 0u; hd < h_cnt; ++hd) {
+                const uint h = h0 + hd;
+                [[unroll]] for (uint i = tid; i < BT * D_CHUNK4; i += WG_SIZE) {
+                    const uint r  = i >> 3u;
+                    const uint c4 = i & 7u;
+                    const uint t  = t0 + r;
+                    vec4 v = vec4(0.0);
+                    if (t < n_tokens) {
+                        const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + (c4_base + c4) * 4u;
+                        if (q_v4_aligned) {
+                            v = qv4[q_base >> 2u];
+                        } else {
+                            v = vec4(q[q_base], q[q_base + 1u], q[q_base + 2u], q[q_base + 3u]);
+                        }
+                    }
+                    q_tile[r][c4] = v;
+                }
+                barrier();
+
+                [[unroll]] for (uint c4 = 0u; c4 < D_CHUNK4; ++c4) {
+                    const vec4 kv0 = k_tile[kl0][c4];
+                    const vec4 kv1 = k_tile[kl1][c4];
+                    const vec4 qv0 = q_tile[tl0 + 0u][c4];
+                    const vec4 qv1 = q_tile[tl0 + 1u][c4];
+                    const vec4 qv2 = q_tile[tl0 + 2u][c4];
+                    const vec4 qv3 = q_tile[tl0 + 3u][c4];
+
+                    qk[hd][0][0] += dot(kv0, qv0);
+                    qk[hd][0][1] += dot(kv0, qv1);
+                    qk[hd][0][2] += dot(kv0, qv2);
+                    qk[hd][0][3] += dot(kv0, qv3);
+
+                    qk[hd][1][0] += dot(kv1, qv0);
+                    qk[hd][1][1] += dot(kv1, qv1);
+                    qk[hd][1][2] += dot(kv1, qv2);
+                    qk[hd][1][3] += dot(kv1, qv3);
+                }
+                barrier();
+            }
+        }
+
+        [[unroll]] for (uint hd = 0u; hd < 4u; ++hd) {
+            if (hd < h_cnt) {
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    const float w = w_tile[hd][tl0 + b];
+                    score[0][b] += max(qk[hd][0][b], 0.0) * w;
+                    score[1][b] += max(qk[hd][1][b], 0.0) * w;
+                }
+            }
+        }
+    }
+
+    const uint ik_arr[2] = { ik0 + kl0, ik0 + kl1 };
+    [[unroll]] for (uint a = 0u; a < 2u; ++a) {
+        const uint ik = ik_arr[a];
+        if (ik < n_kv) {
+            [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                const uint t = t0 + tl0 + b;
+                if (t < n_tokens) {
+                    const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+                    dst[ik + t * d_nb1 + s * d_nb3] = score[a][b] + unpackHalf2x16(uint(mask[mask_offset])).x;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,144 @@
+#version 450
+
+// Compact direct-index sparse selection for QSA / FlashAttention:
+// One workgroup per row: filter live top-k pools, sort them ascending in LDS (deterministic + sequential K/V locality),
+// expand each live pool into its n_blk member cells, append valid extra (tail) cells, and pad tail with -1.
+// Output shape: [n_sel (= n_top * max(n_blk, 1) + n_extra), ne1, ne2, ne3] of int32_t.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_kv;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;   // 0: a pick is a cell
+    uint n_extra;
+    uint has_score;
+    uint n_sel;   // stored in ninf slot
+
+    uint ne1; uint ne2;
+
+    uint m1; uint m2; uint m3;
+    uint nbm1; uint nbm2; uint nbm3;
+    uint nbd1; uint nbd2; uint nbd3;
+
+    uint m_offset;
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly buffer M { int data_m[]; };
+layout(binding = 1, std430) readonly buffer K { int data_k[]; };
+layout(binding = 2, std430) readonly buffer S { uint data_s[]; };
+layout(binding = 3, std430) readonly buffer B { int data_b[]; };
+layout(binding = 4, std430) readonly buffer E { int data_e[]; };
+layout(binding = 5, std430) writeonly buffer D { int data_d[]; };
+
+shared uint s_pools[1024];
+shared uint s_extra[64];
+shared uint s_counts[2]; // [0] = n_live_pools, [1] = n_live_extra
+
+// score > -inf (not -inf and not NaN)
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    const uint i1 = gl_WorkGroupID.x;
+    const uint i2 = gl_WorkGroupID.y;
+    const uint i3 = gl_WorkGroupID.z;
+
+    const uint row   = i1 + ne1*(i2 + ne2*i3);
+    const uint d_row = d_offset + i1*nbd1 + i2*nbd2 + i3*nbd3;
+
+    // Next power of 2 >= n_top (capped at 1024, enforced by supports_op)
+    uint n_sort = 1u;
+    while (n_sort < n_top) {
+        n_sort <<= 1u;
+    }
+
+    for (uint i = tid; i < n_sort; i += BLOCK_SIZE) {
+        uint val = 0xFFFFFFFFu;
+        if (i < n_top) {
+            const int p = data_k[k_offset + row*n_top + i];
+            if (p >= 0 && uint(p) < n_pick) {
+                if (has_score == 0u || is_live(data_s[s_offset + row*n_pick + uint(p)])) {
+                    val = uint(p);
+                }
+            }
+        }
+        s_pools[i] = val;
+    }
+    barrier();
+
+    // Bitonic sort ascending in LDS: all live pools sorted ascending at [0..n_live-1], 0xFFFFFFFFu at tail
+    for (uint k = 2u; k <= n_sort; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < n_sort; i += BLOCK_SIZE) {
+                const uint ixj = i ^ j;
+                if (ixj > i) {
+                    const uint a = s_pools[i];
+                    const uint b = s_pools[ixj];
+                    const bool asc = ((i & k) == 0u);
+                    if (asc ? (a > b) : (a < b)) {
+                        s_pools[i] = b;
+                        s_pools[ixj] = a;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (tid == 0u) {
+        uint lo = 0u;
+        uint hi = n_top;
+        while (lo < hi) {
+            const uint mid = (lo + hi) >> 1u;
+            if (s_pools[mid] != 0xFFFFFFFFu) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        s_counts[0] = lo;
+
+        uint ne = 0u;
+        for (uint e = 0u; e < n_extra; ++e) {
+            const int c = data_e[e_offset + row*n_extra + e];
+            if (c >= 0 && uint(c) < n_kv) {
+                s_extra[ne++] = uint(c);
+            }
+        }
+        s_counts[1] = ne;
+    }
+    barrier();
+
+    const uint n_live         = s_counts[0];
+    const uint n_live_extra   = s_counts[1];
+    const uint stride         = n_blk > 0u ? n_blk : 1u;
+    const uint pool_cells_out = n_live * stride;
+    const uint total_out      = pool_cells_out + n_live_extra;
+
+    for (uint out_i = tid; out_i < n_sel; out_i += BLOCK_SIZE) {
+        int val = -1;
+        if (out_i < pool_cells_out) {
+            const uint pi = out_i / stride;
+            const uint pk = out_i - pi * stride;
+            const uint p  = s_pools[pi];
+            const int  c  = n_blk > 0u ? data_b[b_offset + p*n_blk + pk] : int(p);
+            val = (c >= 0 && uint(c) < n_kv) ? c : -1;
+        } else if (out_i < total_out) {
+            val = int(s_extra[out_i - pool_cells_out]);
+        }
+        data_d[d_row + out_i] = val;
+    }
+}

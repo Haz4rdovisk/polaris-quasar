@@ -11,6 +11,7 @@ PROMPTS = {
     "mix": (CORPUS / "ppl_mix.txt").read_text(),
     "long4k": (CORPUS / "ppl_qwen4.txt").read_text()[:18000],
     "full27k": (CORPUS / "ppl_qwen4.txt").read_text(),
+    "long80k": ((CORPUS / "ppl_qwen4.txt").read_text() + "\n\n") * 3,
     "code": (CORPUS / "eval_code.txt").read_text(),
 }
 
@@ -142,11 +143,12 @@ def main():
                     headers={"Content-Type": "application/json"},
                 )
                 t1 = time.monotonic()
-                with urllib.request.urlopen(req, timeout=360) as r:
+                with urllib.request.urlopen(req, timeout=900) as r:
                     res = json.load(r)
                 dt = time.monotonic() - t1
                 io1 = read_proc_io(proc.pid)
                 vram = int(pathlib.Path("/sys/class/drm/card1/device/mem_info_vram_used").read_text())
+                gtt  = int(pathlib.Path("/sys/class/drm/card1/device/mem_info_gtt_used").read_text())
                 tm = res.get("timings", {})
                 row = {
                     "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -168,10 +170,11 @@ def main():
                     "wall_s": round(dt, 2),
                     "read_mib": round((io1["read_bytes"] - io0["read_bytes"]) / 1048576.0, 1),
                     "vram_gib": round(vram / 1073741824.0, 2),
+                    "gtt_gib": round(gtt / 1073741824.0, 2),
                     "sha256": hashlib.sha256(res.get("content", "").encode()).hexdigest()[:16],
                 }
                 rows.append(row)
-                print(f"  {tname:12s} | PP={row['pp_tps']:6.2f} ({row['pp_n']}t) | TG={row['tg_tps']:5.2f} ({row['tg_n']}t) | read={row['read_mib']:5.1f}MiB | VRAM={row['vram_gib']:.2f}GiB | sha={row['sha256']}", flush=True)
+                print(f"  {tname:12s} | PP={row['pp_tps']:6.2f} ({row['pp_n']}t) | TG={row['tg_tps']:5.2f} ({row['tg_n']}t) | read={row['read_mib']:5.1f}MiB | VRAM={row['vram_gib']:.2f}GiB | GTT={row['gtt_gib']:.2f}GiB | sha={row['sha256']}", flush=True)
         finally:
             if proc.poll() is None:
                 proc.terminate()

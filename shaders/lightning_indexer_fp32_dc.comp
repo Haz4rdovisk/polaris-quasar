@@ -1,0 +1,171 @@
+#version 450
+
+// Polaris Quasar V8 optimized FP32 decode lightning indexer (n_tokens <= 8):
+// 256 threads = 64 keys/WG x 4 threads/key (each thread streams 8 vec4s of K directly into VGPRs!).
+// ZERO k_tile in LDS -> 16.5 KiB LDS total (vs 37.4 KiB) -> 4 waves/SIMD on Polaris10,
+// 1 single barrier, coalesced vec4 loads of K & Q, and subgroupShuffleXor reduction!
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define BINDING_IDX_K 0u
+
+#include "types.glsl"
+#include "fa_types.glsl"
+#define FaTypeV GGML_TYPE_F32
+
+layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
+layout(constant_id = 1) const uint FaBlockBytesK = 4;
+
+#include "flash_attn_dequant.glsl"
+
+#define HEAD_SIZE 128u
+#define WG_SIZE   256u
+#define BK        64u
+#define BT        8u
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf   { float q[]; };
+layout(binding = 0) readonly buffer QBufV4 { vec4  qv4[]; };
+layout(binding = 1) readonly buffer KBufF16 { uint16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF32 { float    k_f32[]; };
+layout(binding = 1) readonly buffer KBufV4  { vec4     k_v4[]; };
+layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { uint16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+// 4 heads * 8 tokens * 32 vec4 * 16B = 16384 B + 128 B = 16512 B (~16.1 KiB -> 3-4 WGs/CU!)
+shared vec4  q_tile[4][BT][HEAD_SIZE / 4u];
+shared float w_tile[4][BT];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik0 = gl_WorkGroupID.x * BK;
+    const uint t0  = gl_WorkGroupID.y * BT;
+    const uint s   = gl_WorkGroupID.z;
+
+    if (fa_type_needs_shmem(FaTypeK)) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+    const uint k_block_elems = fa_block_elems(FaTypeK);
+    const uint k_elem_bytes  = FaBlockBytesK / k_block_elems;
+    const bool k_f32_aligned = (FaTypeK == GGML_TYPE_F32) && ((k_nb2 & 15u) == 0u) && ((k_nb3 & 15u) == 0u);
+    const bool q_v4_aligned  = ((q_nb1 & 3u) == 0u) && ((q_nb2 & 3u) == 0u) && ((q_nb3 & 3u) == 0u);
+
+    // 4 threads per key -> 64 keys/WG; lanes (kl*4 + 0..3) are contiguous inside the same Wave64!
+    const uint kl    = tid >> 2u;
+    const uint d_tid = tid & 3u;
+    const uint ik    = ik0 + kl;
+    const uint n_tok = min(BT, n_tokens - t0);
+
+    float score[BT];
+    [[unroll]] for (uint t = 0u; t < BT; ++t) {
+        score[t] = 0.0;
+    }
+
+    const uint k_offset = (ik < n_kv) ? (ik * k_nb2 + s * k_nb3) : 0u;
+
+    for (uint h0 = 0u; h0 < n_heads; h0 += 4u) {
+        const uint h_cnt = min(4u, n_heads - h0);
+
+        // Stage Q and W for up to 4 heads x n_tok tokens (only 1 barrier per 4 heads!)
+        const uint total_q_v4 = h_cnt * n_tok * (HEAD_SIZE / 4u);
+        for (uint i = tid; i < total_q_v4; i += WG_SIZE) {
+            const uint c4 = i & 31u;
+            const uint rt = (i >> 5u) % n_tok;
+            const uint hd = (i >> 5u) / n_tok;
+            const uint q_base = (h0 + hd) * q_nb1 + (t0 + rt) * q_nb2 + s * q_nb3 + c4 * 4u;
+            q_tile[hd][rt][c4] = q_v4_aligned
+                ? qv4[q_base >> 2u]
+                : vec4(q[q_base], q[q_base + 1u], q[q_base + 2u], q[q_base + 3u]);
+        }
+        if (tid < 4u * BT) {
+            const uint hd = tid / BT;
+            const uint rt = tid % BT;
+            w_tile[hd][rt] = (hd < h_cnt && rt < n_tok) ? weights[(h0 + hd) + (t0 + rt) * w_nb1 + s * w_nb3] : 0.0;
+        }
+        barrier();
+
+        if (ik < n_kv) {
+            float qk[4][BT];
+            [[unroll]] for (uint hd = 0u; hd < 4u; ++hd) {
+                [[unroll]] for (uint rt = 0u; rt < BT; ++rt) {
+                    qk[hd][rt] = 0.0;
+                }
+            }
+
+            // Stream 8 vec4s of K (coalesced across 4 adjacent threads -> 64B cache lines!)
+            [[unroll]] for (uint c = 0u; c < 8u; ++c) {
+                const uint c4 = c * 4u + d_tid;
+                vec4 kv;
+                if (k_f32_aligned) {
+                    kv = k_v4[(k_offset >> 4u) + c4];
+                } else {
+                    const uint e = k_offset / k_elem_bytes + c4 * 4u;
+                    if (FaTypeK == GGML_TYPE_F16) {
+                        kv = vec4(unpackHalf2x16(uint(k_f16[e]) | (uint(k_f16[e + 1u]) << 16u)),
+                                  unpackHalf2x16(uint(k_f16[e + 2u]) | (uint(k_f16[e + 3u]) << 16u)));
+                    } else if (FaTypeK == GGML_TYPE_F32) {
+                        kv = vec4(k_f32[e], k_f32[e + 1u], k_f32[e + 2u], k_f32[e + 3u]);
+                    } else if (FaTypeK == GGML_TYPE_BF16) {
+                        kv = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1u], k_bf16[e + 2u], k_bf16[e + 3u]));
+                    } else {
+                        kv = dequantize4((c4 * 4u) / k_block_elems, (c4 * 4u) % k_block_elems, k_offset / FaBlockBytesK, BINDING_IDX_K);
+                    }
+                }
+
+                for (uint hd = 0u; hd < h_cnt; ++hd) {
+                    for (uint rt = 0u; rt < n_tok; ++rt) {
+                        qk[hd][rt] += dot(kv, q_tile[hd][rt][c4]);
+                    }
+                }
+            }
+
+            // Reduce across the 4 threads owning this key using subgroupShuffleXor (zero LDS!)
+            for (uint hd = 0u; hd < h_cnt; ++hd) {
+                for (uint rt = 0u; rt < n_tok; ++rt) {
+                    float v = qk[hd][rt];
+                    v += subgroupShuffleXor(v, 1u);
+                    v += subgroupShuffleXor(v, 2u);
+                    if (d_tid == 0u) {
+                        score[rt] += max(v, 0.0) * w_tile[hd][rt];
+                    }
+                }
+            }
+        }
+
+        if (h0 + 4u < n_heads) {
+            barrier();
+        }
+    }
+
+    if (ik < n_kv && d_tid == 0u) {
+        for (uint rt = 0u; rt < n_tok; ++rt) {
+            const uint t = t0 + rt;
+            const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+            dst[ik + t * d_nb1 + s * d_nb3] = score[rt] + unpackHalf2x16(uint(mask[mask_offset])).x;
+        }
+    }
+}

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Qwen4-35B-A3B Polaris Quasar v7 Launcher (192K) — Ora-2.6bpw default
+# Qwen4-35B-A3B Polaris Quasar v8 Launcher (192K) — Ora-2.6bpw default
 # OpenAI-compatible API via llama-server (RX 590 8GB + i7-7700 + 16GB DDR4)
 # Override any option via env vars:
-#   HOST, PORT, MODEL, PLE, MTP_DRAFT (default 5), MTP_PMIN (default 0.5),
+#   HOST, PORT, MODEL, PLE, MTP_DRAFT (default 6, adaptive 2/3/5/6), MTP_PMIN (default 0.5),
 #   GPU_MTP (default 1), KV_QUALITY=0|1, HYBRID_GTT=1|0, FUSE_SWIGLU=1|0,
 #   KV_GTT (default -1), EXPDEC_MIN_N (default 9), EXPDEC_MAX_N (default 512),
-#   SPARSE_PREFILL (default 1), CACHE_RAM (default 1024 MiB), UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
+#   SPARSE_PREFILL (default 1), DIRECT_SPARSE (default 1), LI_OPT (default 1),
+#   ADAPTIVE_MTP (default 1), PRESENCE_PENALTY (default 0.35), REPEAT_LAST_N (default 256),
+#   CACHE_RAM (default 2048 MiB), UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
 
 LAB="$HOME/qwen4-ember-lab"
 BIN_DIR="${BIN_DIR:-$LAB/llama.cpp/build/bin}"
@@ -19,8 +21,13 @@ PORT="${PORT:-8080}"
 CTX="${CTX:-196608}"
 UB="${UB:-1024}"
 THREADS="${THREADS:-4}"
-MTP_DRAFT="${MTP_DRAFT:-5}"
+MTP_DRAFT="${MTP_DRAFT:-6}"
 MTP_PMIN="${MTP_PMIN:-0.5}"
+ADAPTIVE_MTP="${ADAPTIVE_MTP:-1}"
+PRESENCE_PENALTY="${PRESENCE_PENALTY:-0.35}"
+REPEAT_LAST_N="${REPEAT_LAST_N:-256}"
+DIRECT_SPARSE="${DIRECT_SPARSE:-1}"
+LI_OPT="${LI_OPT:-1}"
 GPU_MTP="${GPU_MTP:-1}"
 KV_QUALITY="${KV_QUALITY:-0}"
 HYBRID_GTT="${HYBRID_GTT:-1}"
@@ -33,18 +40,18 @@ KV_GTT="${KV_GTT:--1}"
 EXPDEC_MIN_N="${EXPDEC_MIN_N:-9}"
 EXPDEC_MAX_N="${EXPDEC_MAX_N:-512}"
 SPARSE_PREFILL="${SPARSE_PREFILL:-1}"
-CACHE_RAM="${CACHE_RAM:-1024}"
+CACHE_RAM="${CACHE_RAM:-2048}"
 
 if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-3584}"
-    GTT_MIB="${GTT_MIB:-5200}"
+    CACHE_MIB="${CACHE_MIB:-3328}"
+    GTT_MIB="${GTT_MIB:-5500}"
 else
     CTK="q4_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-3840}"
-    GTT_MIB="${GTT_MIB:-5200}"
+    CACHE_MIB="${CACHE_MIB:-3584}"
+    GTT_MIB="${GTT_MIB:-5500}"
 fi
 
 for f in "$BIN_DIR/llama-server" "$MODEL" "$PLE"; do
@@ -92,14 +99,20 @@ export EMBER_FAST_DRAFT_SAMPLE="$FAST_DRAFT_SAMPLE"
 export EMBER_DECODE_RESERVE_N="${EMBER_DECODE_RESERVE_N:-8}"
 export EMBER_KV_PAD_LONG="${EMBER_KV_PAD_LONG:-1024}"
 export EMBER_LAZY_GRAMMAR_BACKEND_SAMPLING="${EMBER_LAZY_GRAMMAR_BACKEND_SAMPLING:-1}"
+export EMBER_QSA_DIRECT_SPARSE="$DIRECT_SPARSE"
+export EMBER_VK_FA_DEQUANT_MAX_MIB="${EMBER_VK_FA_DEQUANT_MAX_MIB:-16}"
+export EMBER_VK_LI_OPT="$LI_OPT"
+export EMBER_ADAPTIVE_MTP="$ADAPTIVE_MTP"
+export EMBER_GPU_PENALTIES_MTP="${EMBER_GPU_PENALTIES_MTP:-1}"
+export EMBER_VK_BK256_MAX_N="${EMBER_VK_BK256_MAX_N:-32}"
 
 OT_SPEC='token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 if [[ "$GPU_MTP" == "1" ]]; then
     OT_SPEC='blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
 fi
 
-echo "Starting Qwen4-35B-A3B Polaris Quasar v7 (192K) on http://$HOST:$PORT"
-echo "  model=$(basename "$MODEL") | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | gpu_mtp=$GPU_MTP | expdec=${EXPDEC_MIN_N}..${EXPDEC_MAX_N} | sparse_pf=$SPARSE_PREFILL | mtp=$MTP_DRAFT (p_min=$MTP_PMIN)"
+echo "Starting Qwen4-35B-A3B Polaris Quasar v8 (192K) on http://$HOST:$PORT"
+echo "  model=$(basename "$MODEL") | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | gpu_mtp=$GPU_MTP | direct_sparse=$DIRECT_SPARSE | li_opt=$LI_OPT | adaptive_mtp=$ADAPTIVE_MTP (cap=$MTP_DRAFT) | pp=$PRESENCE_PENALTY/$REPEAT_LAST_N"
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \
@@ -122,6 +135,8 @@ exec "$BIN_DIR/llama-server" \
     --spec-draft-n-max "$MTP_DRAFT" \
     --spec-draft-p-min "$MTP_PMIN" \
     --spec-draft-type-k "$CTK" --spec-draft-type-v "$CTV" \
+    --presence-penalty "$PRESENCE_PENALTY" \
+    --repeat-last-n "$REPEAT_LAST_N" \
     --jinja \
     $([[ "$BACKEND_SAMPLING" == "1" ]] && echo "--backend-sampling") \
     ${EXTRA_ARGS:-} \

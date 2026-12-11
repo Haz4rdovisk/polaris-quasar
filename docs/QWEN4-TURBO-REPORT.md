@@ -235,3 +235,49 @@ Motivada pela auditoria de uma sessão real do OpenCode até `~80K` tokens na v6
 ### 4. Artefatos & Checkpoint Imutável v7
 - `~/qwen4-ember-lab/checkpoint-turbo-v7/` (`44` arquivos com `SHA256SUMS`, binários, shaders e `qwen4-polaris-turbo-v7.patch` de `11.596` linhas validado com `git apply --check` sobre `0a59041a`).
 - Repositório local sincronizado e publicado em `origin/main`.
+
+
+---
+
+## Polaris Quasar v8 — Direct Compact Sparse QSA (`8 MiB` fixo até `256K`), Lightning Indexer `2.0–2.8×`, Adaptive MTP + GPU Penalties e Fix de Detach de Gramática (`Ora-2.6bpw`)
+
+### 1. Resumo Executivo (v8 vs v7)
+A **Polaris Quasar v8** atacou diretamente o último teto estrutural de sessões ultra-longas (`81K–128K+` na RX 590) e a fluidez agêntica em produção com `--presence-penalty 0.35 --backend-sampling` — eliminando o spill de VRAM de `256–512 MiB` da máscara F16 do QSA, dobrando a velocidade do `LIGHTNING_INDEXER`, desbloqueando `--presence-penalty` na GPU com MTP e corrigindo um bug silencioso de fallback de gramática herdado desde a v6:
+
+| Perfil (`Ora-2.6bpw`, c/ `--presence-penalty 0.35` na GPU) | Zero-Sync | KV (Alocação) | V7 (`1.8K` / Longo) | **V8 (`1.8K` / Longo)** | Ganho V8 vs V7 | Peak VRAM / GTT |
+|---|---:|---|---|---|---:|---:|
+| **`32K` (`Adaptive MTP 2..6`)** | **40/40** | VRAM | `315.23 / 77.76`<br>`6.2K`: `266.30 / 35.18` | **`315.43 / 77.17 t/s`**<br>**`6.2K`: `290.69 / 37.32 t/s`** | **`+9.2% PP / +6.1% TG` @ 6.2K** | `7.36 / 4.99 GiB` |
+| **`64K` (`Adaptive MTP 2..6`)** | **40/40** | VRAM | `316.88 / 71.99`<br>`27K`: `263.15 / 34.33` | **`315.19 / 70.53 t/s`**<br>**`27K`: `279.62 / 37.84 t/s`** | **`+6.3% PP / +10.2% TG` @ 27K** | `7.16 / 5.59 GiB` |
+| **`128K Hero` (`c=4096, gtt=5200`)** | **40/40** | **`KV_GTT=-1`** | `303.55 / 74.32`<br>`27K`: `257.53 / 34.55`<br>`81K`: **SPILL `10.19 TG`** | **`316.67 / 73.61 t/s`**<br>**`27K`: `272.94 / 41.35 t/s`**<br>**`81K`: `252.96 / 47.41 t/s`** | **`+4.3% PP` (1.8K)**<br>**`+6.0% PP / +19.7% TG` (27K)**<br>**`4.65× TG` @ 81K (zero spill!)** | **`7.482 / 6.178 GiB`** *(poll contínuo 0.5s)* |
+| **`192K` (`c=3584, gtt=5500`)** | **40/40 + GPU MTP** | **`KV_GTT=-1`** | `302.76 / 64.65` | **`314.07 / 67.13 t/s`**<br>`6.2K`: `288.92 / 33.61` | **`+3.7% PP / +3.8% TG`** | `7.02 / 7.13 GiB` |
+| **`256K` (`c=3328, gtt=4200`)** | **29/40** | **`KV_GTT=8`** | `234.01 / 49.61` | **`289.13 / 53.64 t/s`**<br>`6.2K`: `261.45 / 29.49` | **`+23.6% PP / +8.1% TG`** | `6.96 / 6.36 GiB` |
+
+*(Hashes determinísticos `SHA256` 100% idênticos entre todos os perfis: `mix-warm`: `01bd38d36ba8fbd2`, `mix-meas`: `0f71ce7a738e936c`, `long4k`: `2342109dac44a604`, `full27k`: `90fc33d1db59e4bf`, `long80k`: `d93850a80095c658`; `0.0 MiB` de leitura de disco em `mix / full27k / long80k`.)*
+
+### 2. Arquitetura dos Sprints da v8
+1. **Sprint 1 (HERO) — Direct Compact Sparse QSA (`EMBER_QSA_DIRECT_SPARSE=1`, `EMBER_VK_FA_DEQUANT_MAX_MIB=16`):**
+   - Novo shader **`top_k_mask_i32.comp`** (bitonic sort determinístico em LDS sobre `<= 1024` pools ativos + cauda válida -> saída compacta `I32` `[n_sel=2051, n_tokens]` = **`8 MiB` fixos mesmo em `256K`!**), eliminando a máscara densa F16 `sel[n_kv, n_tokens]` (`256 MiB` em `128K`, `512 MiB` em `256K`) e o passe extra `flash_attn_sparse_compact`.
+   - Consumido diretamente por `flash_attn.comp` (`QSA_DIRECT_SPARSE_IDX`) com threshold `n_kv >= 2 * n_sel` (`> 4102`), validado por dump de tensores na Layer 3 (`max_diff = 4e-6` sobre `4.19M` elementos vs FA denso).
+   - Cap `EMBER_VK_FA_DEQUANT_MAX_MIB=16` impede o crescimento permanente de `prealloc_x` (`use_dequant_kv`) para `128 MiB` em `64K+`, mantendo o pico contínuo em `81,159t` a **`7.482 GiB / 7.750 GiB` VRAM** (`+274 MiB` de folga -> zero spill garantido até `100%` dos `131,072t`).
+2. **Sprint 2 — FP32 `LIGHTNING_INDEXER` `2.0×–2.8×` mais rápido (`EMBER_VK_LI_OPT=1`):**
+   - **`lightning_indexer_fp32_pf.comp`** (`n_tokens >= 16`): `BK=32, BT=64, D_CHUNK=32`, register tiling `2×4`, loads `vec4`, **`13.312 B` LDS** (vs `37.376 B`), `3 subgroups/SIMD`, `8×` menos leituras globais de K (**`2.05×–2.12×` mais rápido**: `2.027 -> 956 us` @ 2K, `5.575 -> 2.722 us` @ 6K).
+   - **`lightning_indexer_fp32_dc.comp`** (`n_tokens < 16`): zero `k_tile` em LDS, 4 threads/key coalesced `vec4`, `subgroupShuffleXor`, 1 única barreira, **`16.896 B` LDS**, `3 subgroups/SIMD` (**`2.4×–2.8×` mais rápido**: `173.2 -> 62.4 us` @ 27K).
+3. **Sprint 3 — Adaptive MTP (`EMBER_ADAPTIVE_MTP=1`) + GPU Penalties com MTP (`EMBER_GPU_PENALTIES_MTP=1`):**
+   - EWMA por sequência (`alpha=0.25`, init `0.75`) em `common/speculative.cpp` ajustando dinamicamente o draft entre `2 / 3 / 5 / 6` (teto `--spec-draft-n-max 6`), atingindo `mean len = 6.30` em trechos previsíveis e cortando desperdício em alta entropia (`+9.8%` em código, `+4.4%` em 4K).
+   - Removido o bloqueio `n_outputs_max_per_seq > 1` em `src/llama-sampler.cpp` (`llama_sampler_penalties_backend_init`), com reuso de `inp_token_ids`/`inp_counts` por contexto e `ggml_dup(ctx, logits)` antes de `ggml_set_rows` in-place (protegendo a row 0 contra dupla penalidade). Recuperou **`+16.8%` de decode** (`53.22 -> 62.17 t/s`) com `--presence-penalty 0.35 --repeat-last-n 256` ativo na GPU.
+4. **Sprint 4 — Short-Prefill `BK=256` (`EMBER_VK_BK256_MAX_N=32`) & `--cache-ram 4096`:**
+   - Dispatch `BK=256` chunked para `n = 9..32` (`-7.8%` em `17t`: `463 -> 427 ms`; `-4.0%` em `30t`: `474 -> 455 ms`; zero regressão em `37t..68t`).
+   - `--cache-ram` ampliado para `4096 MiB` (`64K/128K`), `3072 MiB` (`32K`) e `2048 MiB` (`192K/256K`) para reter estados completos de `81K` na RAM sem eviction.
+   - *(Experimento rejeitado e revertido: `EMBER_VK_GCN_SPLITK_OPT=4` em `q8_0 hc_down` deu `+2.4%` PP mas violou o gate de PPL — `4.8716 -> 4.8985` em `-c 512` e `3.7535 -> 3.7599` em `-c 8192` — revertido imediatamente conforme a política científica do projeto.)*
+5. **Sprint 5 — Fix Crítico de Produção (`llama_sampler_backend_detach`):**
+   - A bateria automatizada de gramática capturou um bug real herdado desde a v6/v7: quando um slot faz fallback de `--backend-sampling` para CPU ao acionar gramática (`llama_set_sampler(ctx, id, nullptr)`), `chain->is_init` e `entry.is_backend` permaneciam `true`, fazendo `llama_sampler_chain_apply` pular todos os samplers de CPU como no-op e cair repetidamente no fallback de primeiro token válido.
+   - Implementado `llama_sampler_backend_detach()` em `src/llama-sampler.{h,cpp}` + `src/llama-context.cpp`; validado 3/3 com `json_schema` estrito (`top_k=5`), `tool_calls` XML com `<think>`, e stress extremo `top_k=1` com prompt contraditório (`0` crashes, JSON/tools 100% válidos).
+
+### 3. Quality Gates de Perplexidade V8
+- **`Ora-2.6bpw` KV `Q8_0/Q4_0` (`-c 512`, 8 chunks):** **`4.8816 ± 0.23897`** (**`0.0000%` Δ PPL**)
+- **`Ora-2.6bpw` KV `Q4_0/Q4_0` (`-c 512`, 8 chunks):** **`4.8716 ± 0.23875`** (**`0.0000%` Δ PPL**)
+- **`Ora-2.6bpw` Long-Context (`-c 8192`, 2 chunks, `-ub 1024`, `DIRECT_SPARSE=1`, `LI_OPT=1`):** **`3.7535`** (`<= 3.7574` PASS; `35.26 s/pass` vs `36.95 s/pass` na v7)
+
+### 4. Artefatos & Checkpoint Imutável v8
+- `~/qwen4-ember-lab/checkpoint-turbo-v8/` (**`64` arquivos verificados `OK` via `sha256sum -c SHA256SUMS`**, binários, shaders, launchers e `qwen4-polaris-turbo-v8.patch` de `12.785` linhas / `642.574` bytes validado com `git apply --check` sobre `0a59041a`).
+- Repositório local sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/run-qwen4-turbo-{32,64,128,192,256}k.sh`, `benchmarks/bench-v4.py`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`.
