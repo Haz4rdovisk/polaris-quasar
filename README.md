@@ -1,6 +1,6 @@
 # Polaris Quasar v11 — Quantum Singularity
 
-> **High-throughput, long-context (`32K–256K`) Vulkan inference stack for Qwen4-35B-A3B MoE on legacy 8 GB AMD Polaris GPUs (`RX 590 / gfx803`) — hitting `50.09 t/s` (`T=0.0`), `47.49–48.04 t/s` (`T=0.6` agentic OpenCode), `83.47 t/s` (`32K` edit), `63.49 t/s` (`81K` filled), and `-18.5%` lower 32K KL divergence via native Vulkan `NVFP4` KV cache, with `0` register spills and `7/7` Quality Gates passed.**
+> **High-throughput, long-context (`32K–256K`) Vulkan inference stack for Qwen4-35B-A3B MoE on legacy 8 GB AMD Polaris GPUs (`RX 590 / gfx803`) — hitting `55.52 t/s` (`128K` code), `82.12 t/s` (`128K` edit), `83.47 t/s` (`32K` edit), `65.16 t/s` (`81K` filled!), `50.09 t/s` (`T=0.0` weighted) / `47.49–48.04 t/s` (`T=0.6` OpenCode), and `-18.5%` lower 32K KL divergence via native Vulkan `NVFP4` KV cache, with `0` register spills and `7/7` Quality Gates passed.**
 
 [![Engine](https://img.shields.io/badge/Engine-llama.cpp%20%40%200a59041-blue)](https://github.com/ggml-org/llama.cpp)
 [![Backend](https://img.shields.io/badge/Backend-Vulkan%20%2F%20Mesa%20RADV%20ACO-red)](https://docs.mesa3d.org/drivers/radv.html)
@@ -115,7 +115,7 @@ Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly 
 |---|---|---|---:|---:|---:|---:|---:|---|---:|
 | **`32K`** | `40/40` | `NVFP4` (VRAM) | `4864 MiB` | **`52.91 t/s`** | **`83.47 t/s`** | `36.38 t/s` | **`45.85 t/s`** | — | `7.407 / 4.479 GiB` |
 | **`64K`** | `40/40` | `NVFP4` (VRAM) | `4352 MiB` | **`52.86 t/s`** | **`77.64 t/s`** | `36.57 t/s` | — | **`27K`: `246.79` / `35.58 t/s`** | `7.190 / 4.996 GiB` |
-| **`128K Hero`** | `40/40` | `NVFP4` (`KV_GTT=-1`) | `4544 MiB` | **`53.83 t/s`** | **`79.44 t/s`** | **`43.11 t/s`** | **`46.29 t/s`** | **`27K`: `264.16` / `34.72 t/s`**<br>**`81K`: `249.58` / `63.49 t/s`** | **`7.263 / 5.552 GiB`** *(81K)* |
+| **`128K Hero` (v11.1)** | `40/40` | `NVFP4` (`KV_GTT=-1`) | `4736 MiB` | **`55.52 t/s`** | **`82.12 t/s`** | **`43.11 t/s`** | **`46.29 t/s`** | **`27K`: `260.17` / `33.73 t/s`**<br>**`81K`: `248.99` / `65.16 t/s`** | **`7.450 / 5.364 GiB`** *(81K)*<br>**`7.447 GiB`** *(110K NIH)* |
 | **`192K`** | `40/40` | `NVFP4` (`KV_GTT=-1`) | `4096 MiB` | **`49.54 t/s`** | **`74.32 t/s`** | `34.60 t/s` | — | — | `6.875 / 6.367 GiB` |
 | **`256K`** | `32/40` | `NVFP4` (`KV_GTT=8`) | `3840 MiB` | **`47.85 t/s`** | **`69.22 t/s`** | `33.06 t/s` | — | — | `7.112 / 5.829 GiB` |
 
@@ -217,7 +217,7 @@ SPEC_MODE=mtp ./launchers/run-qwen4-turbo-128k.sh
 | `KV_MODE` / `KV_QUALITY` | `nvfp4` / `0` | Native Vulkan `NVFP4-G16` KV cache (`576 B/cell`, `-18.5%` 32K KL); set `KV_MODE=q4_0` or `KV_QUALITY=1` (`Q8_0/Q4_0`). |
 | `EMBER_DFLASH2_ATTN_TAP` | `1` | Taps `attn_mix.cur` in `qwen4exp.cpp` for Qwen4 DFlash2 (2–3× acceptance lift). |
 | `EMBER_DFLASH2_N_MAX` / `SAM_N_MAX` | `3` / `7` | Decouples DFlash2 parallel width (`3`) from SAM verbatim burst length (`7`). |
-| `EMBER_DFLASH2_COST_MODEL` / `_PENALTY_SYNC` / `_GRAMMAR_MASK` | `1` / `1` / `1` | RX 590 expert-union adaptive DFlash2 pruning, target penalty sync, and active grammar masking. |
+| `EMBER_DFLASH2_COST_MODEL` / `_ESCAPE` / `_PENALTY_SYNC` / `_GRAMMAR_MASK` | `1` / `1` / `1` / `1` | RX 590 expert-union adaptive DFlash2 pruning, `v*=0` low-acceptance escape valve, target penalty sync, and active grammar masking. |
 | `EMBER_SESSION_SAM` / `EMBER_REPO_SAM_DIR` | `1` / unset | Compaction-proof `131K` host-RAM Session-SAM + optional `512K` cross-file Repo-SAM (`0 MiB` VRAM). |
 | `EMBER_SAM_ADAPTIVE` / `EMBER_SAM_GRAMMAR_MASK` | `1` / `1` | Adaptive SAM circuit breaker (eliminates death loops) + grammar-safe SAM filtering. |
 | `EMBER_SPEC_LOSSY_TAU` | `0` (lossless) | Opt-in experimental typical acceptance threshold (never enabled by default; never bypasses grammar). |

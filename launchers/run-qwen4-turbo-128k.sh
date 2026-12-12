@@ -79,17 +79,17 @@ if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
     CTV="q4_0"
     CACHE_MIB="${CACHE_MIB:-4288}"
-    GTT_MIB="${GTT_MIB:-4800}"
+    GTT_MIB="${GTT_MIB:-4600}"
 elif [[ "$KV_MODE" == "q4_0" ]]; then
     CTK="q4_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-4544}"
-    GTT_MIB="${GTT_MIB:-4800}"
+    CACHE_MIB="${CACHE_MIB:-4736}"
+    GTT_MIB="${GTT_MIB:-4600}"
 else
     CTK="nvfp4"
     CTV="nvfp4"
-    CACHE_MIB="${CACHE_MIB:-4544}"
-    GTT_MIB="${GTT_MIB:-4800}"
+    CACHE_MIB="${CACHE_MIB:-4736}"
+    GTT_MIB="${GTT_MIB:-4600}"
 fi
 
 if [[ "$SPEC_MODE" == "mtp" && -z "${CACHE_MIB_OVERRIDE:-}" ]]; then
@@ -163,6 +163,7 @@ fi
 export EMBER_DFLASH2_ATTN_TAP=1
 export EMBER_DFLASH2_N_MAX="$DFLASH2_N_MAX"
 export EMBER_DFLASH2_COST_MODEL="$DFLASH2_COST_MODEL"
+export EMBER_DFLASH2_ESCAPE="${DFLASH2_ESCAPE:-1}"
 export EMBER_DFLASH2_PENALTY_SYNC=1
 export EMBER_DFLASH2_GRAMMAR_MASK=1
 export EMBER_DFLASH2_DRAFT_TEMP_SCALE="$DFLASH2_TEMP_SCALE"
