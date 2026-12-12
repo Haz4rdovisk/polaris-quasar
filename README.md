@@ -1,4 +1,4 @@
-# Polaris Quasar v11.1 — Quantum Singularity
+# Polaris Quasar v11.1
 
 > **High-throughput, long-context (`32K–256K`) Vulkan inference stack for Qwen4-35B-A3B MoE on legacy 8 GB AMD Polaris GPUs (`RX 590 / gfx803`) — hitting `55.52 t/s` (`128K` code), `82.12 t/s` (`128K` edit), `83.47 t/s` (`32K` edit), `65.16 t/s` (`81K` filled!), `50.09 t/s` (`T=0.0` weighted) / `47.49–48.04 t/s` (`T=0.6` OpenCode), and `-18.5%` lower 32K KL divergence via native Vulkan `NVFP4` KV cache, with `0` register spills and `7/7` Quality Gates passed.**
 
