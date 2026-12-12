@@ -49,60 +49,93 @@ const uint TPB = 16u;
 void calc_superblock_vram(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 16u * itid;
     const uint nibble_shift = 4u * (itid & 1u);
-    const uint ib32 = itid / 2u;
-    const uint b_base = (b_offset + y_idx) / 4u;
+    const uint ib32 = itid >> 1;
+    const uint b_base = (b_offset + y_idx) >> 2;
+
+    const vec4 b00 = vec4(data_b_v4[b_base + 0u]);
+    const vec4 b04 = vec4(data_b_v4[b_base + 1u]);
+    const vec4 b10 = vec4(data_b_v4[b_base + 2u]);
+    const vec4 b14 = vec4(data_b_v4[b_base + 3u]);
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-        const float d_g = float(data_a_gate[ibi].d);
-        const uint scale_g = (data_a_gate[ibi].scales[ib32] >> nibble_shift) & 0xFu;
-        const float db_g = d_g * (0.5f + float(scale_g)) * 0.25f;
-        const uint qh_g = data_a_gate[ibi].qh[ib32];
-        const u8vec2 qs16_g = unpack8(uint32_t(data_a_gate_packed16[ibi].qs[itid])).xy;
-        const u8vec2 sign16_g = unpack8(uint32_t(data_a_gate_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
+        {
+            const float d_g = float(data_a_gate[ibi].d);
+            const uint scale_g = (data_a_gate[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            const float db_g = d_g * (0.5f + float(scale_g)) * 0.25f;
+            const uint qh_g = data_a_gate[ibi].qh[ib32];
+            const u8vec2 qs16_g = unpack8(uint32_t(data_a_gate_packed16[ibi].qs[itid])).xy;
+            const u8vec2 sign16_g = unpack8(uint32_t(data_a_gate_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
 
-        const float d_u = float(data_a_up[ibi].d);
-        const uint scale_u = (data_a_up[ibi].scales[ib32] >> nibble_shift) & 0xFu;
-        const float db_u = d_u * (0.5f + float(scale_u)) * 0.25f;
-        const uint qh_u = data_a_up[ibi].qh[ib32];
-        const u8vec2 qs16_u = unpack8(uint32_t(data_a_up_packed16[ibi].qs[itid])).xy;
-        const u8vec2 sign16_u = unpack8(uint32_t(data_a_up_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
-
-        [[unroll]] for (uint l = 0u; l < 2u; ++l) {
-            const vec4 b0 = vec4(data_b_v4[b_base + 2u * l + 0u]);
-            const vec4 b4 = vec4(data_b_v4[b_base + 2u * l + 1u]);
-
-            const uint8_t sg = sign16_g[l];
-            const uvec2 gg = iq2s_grid[uint(qs16_g[l]) | ((qh_g << (8u - nibble_shift - 2u * l)) & 0x300u)];
-            const vec4 g0 = vec4(unpack8(gg.x));
-            const vec4 g1 = vec4(unpack8(gg.y));
-            const FLOAT_TYPE sum_g =
-                fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sg &   1u) != 0u ? -g0.x : g0.x),
-                fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sg &   2u) != 0u ? -g0.y : g0.y),
-                fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sg &   4u) != 0u ? -g0.z : g0.z),
-                fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sg &   8u) != 0u ? -g0.w : g0.w),
-                fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sg &  16u) != 0u ? -g1.x : g1.x),
-                fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sg &  32u) != 0u ? -g1.y : g1.y),
-                fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sg &  64u) != 0u ? -g1.z : g1.z),
-                fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sg & 128u) != 0u ? -g1.w : g1.w),
+            const uint8_t sg0 = sign16_g.x;
+            const uvec2 gg0 = iq2s_grid[uint(qs16_g.x) | ((qh_g << (8u - nibble_shift)) & 0x300u)];
+            const vec4 g0a = vec4(unpack8(gg0.x));
+            const vec4 g0b = vec4(unpack8(gg0.y));
+            const FLOAT_TYPE sum0 =
+                fma(FLOAT_TYPE(b00.x), FLOAT_TYPE((sg0 &   1u) != 0u ? -g0a.x : g0a.x),
+                fma(FLOAT_TYPE(b00.y), FLOAT_TYPE((sg0 &   2u) != 0u ? -g0a.y : g0a.y),
+                fma(FLOAT_TYPE(b00.z), FLOAT_TYPE((sg0 &   4u) != 0u ? -g0a.z : g0a.z),
+                fma(FLOAT_TYPE(b00.w), FLOAT_TYPE((sg0 &   8u) != 0u ? -g0a.w : g0a.w),
+                fma(FLOAT_TYPE(b04.x), FLOAT_TYPE((sg0 &  16u) != 0u ? -g0b.x : g0b.x),
+                fma(FLOAT_TYPE(b04.y), FLOAT_TYPE((sg0 &  32u) != 0u ? -g0b.y : g0b.y),
+                fma(FLOAT_TYPE(b04.z), FLOAT_TYPE((sg0 &  64u) != 0u ? -g0b.z : g0b.z),
+                fma(FLOAT_TYPE(b04.w), FLOAT_TYPE((sg0 & 128u) != 0u ? -g0b.w : g0b.w),
                 FLOAT_TYPE(0.0)))))))));
-            temp_g[n] = fma(db_g, sum_g, temp_g[n]);
 
-            const uint8_t su = sign16_u[l];
-            const uvec2 gu = iq2s_grid[uint(qs16_u[l]) | ((qh_u << (8u - nibble_shift - 2u * l)) & 0x300u)];
-            const vec4 u0 = vec4(unpack8(gu.x));
-            const vec4 u1 = vec4(unpack8(gu.y));
-            const FLOAT_TYPE sum_u =
-                fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((su &   1u) != 0u ? -u0.x : u0.x),
-                fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((su &   2u) != 0u ? -u0.y : u0.y),
-                fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((su &   4u) != 0u ? -u0.z : u0.z),
-                fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((su &   8u) != 0u ? -u0.w : u0.w),
-                fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((su &  16u) != 0u ? -u1.x : u1.x),
-                fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((su &  32u) != 0u ? -u1.y : u1.y),
-                fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((su &  64u) != 0u ? -u1.z : u1.z),
-                fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((su & 128u) != 0u ? -u1.w : u1.w),
+            const uint8_t sg1 = sign16_g.y;
+            const uvec2 gg1 = iq2s_grid[uint(qs16_g.y) | ((qh_g << (6u - nibble_shift)) & 0x300u)];
+            const vec4 g1a = vec4(unpack8(gg1.x));
+            const vec4 g1b = vec4(unpack8(gg1.y));
+            const FLOAT_TYPE sum1 =
+                fma(FLOAT_TYPE(b10.x), FLOAT_TYPE((sg1 &   1u) != 0u ? -g1a.x : g1a.x),
+                fma(FLOAT_TYPE(b10.y), FLOAT_TYPE((sg1 &   2u) != 0u ? -g1a.y : g1a.y),
+                fma(FLOAT_TYPE(b10.z), FLOAT_TYPE((sg1 &   4u) != 0u ? -g1a.z : g1a.z),
+                fma(FLOAT_TYPE(b10.w), FLOAT_TYPE((sg1 &   8u) != 0u ? -g1a.w : g1a.w),
+                fma(FLOAT_TYPE(b14.x), FLOAT_TYPE((sg1 &  16u) != 0u ? -g1b.x : g1b.x),
+                fma(FLOAT_TYPE(b14.y), FLOAT_TYPE((sg1 &  32u) != 0u ? -g1b.y : g1b.y),
+                fma(FLOAT_TYPE(b14.z), FLOAT_TYPE((sg1 &  64u) != 0u ? -g1b.z : g1b.z),
+                fma(FLOAT_TYPE(b14.w), FLOAT_TYPE((sg1 & 128u) != 0u ? -g1b.w : g1b.w),
+                sum0))))))));
+            temp_g[n] = fma(FLOAT_TYPE(db_g), sum1, temp_g[n]);
+        }
+        {
+            const float d_u = float(data_a_up[ibi].d);
+            const uint scale_u = (data_a_up[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            const float db_u = d_u * (0.5f + float(scale_u)) * 0.25f;
+            const uint qh_u = data_a_up[ibi].qh[ib32];
+            const u8vec2 qs16_u = unpack8(uint32_t(data_a_up_packed16[ibi].qs[itid])).xy;
+            const u8vec2 sign16_u = unpack8(uint32_t(data_a_up_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
+
+            const uint8_t su0 = sign16_u.x;
+            const uvec2 gu0 = iq2s_grid[uint(qs16_u.x) | ((qh_u << (8u - nibble_shift)) & 0x300u)];
+            const vec4 u0a = vec4(unpack8(gu0.x));
+            const vec4 u0b = vec4(unpack8(gu0.y));
+            const FLOAT_TYPE sum0 =
+                fma(FLOAT_TYPE(b00.x), FLOAT_TYPE((su0 &   1u) != 0u ? -u0a.x : u0a.x),
+                fma(FLOAT_TYPE(b00.y), FLOAT_TYPE((su0 &   2u) != 0u ? -u0a.y : u0a.y),
+                fma(FLOAT_TYPE(b00.z), FLOAT_TYPE((su0 &   4u) != 0u ? -u0a.z : u0a.z),
+                fma(FLOAT_TYPE(b00.w), FLOAT_TYPE((su0 &   8u) != 0u ? -u0a.w : u0a.w),
+                fma(FLOAT_TYPE(b04.x), FLOAT_TYPE((su0 &  16u) != 0u ? -u0b.x : u0b.x),
+                fma(FLOAT_TYPE(b04.y), FLOAT_TYPE((su0 &  32u) != 0u ? -u0b.y : u0b.y),
+                fma(FLOAT_TYPE(b04.z), FLOAT_TYPE((su0 &  64u) != 0u ? -u0b.z : u0b.z),
+                fma(FLOAT_TYPE(b04.w), FLOAT_TYPE((su0 & 128u) != 0u ? -u0b.w : u0b.w),
                 FLOAT_TYPE(0.0)))))))));
-            temp_u[n] = fma(db_u, sum_u, temp_u[n]);
+
+            const uint8_t su1 = sign16_u.y;
+            const uvec2 gu1 = iq2s_grid[uint(qs16_u.y) | ((qh_u << (6u - nibble_shift)) & 0x300u)];
+            const vec4 u1a = vec4(unpack8(gu1.x));
+            const vec4 u1b = vec4(unpack8(gu1.y));
+            const FLOAT_TYPE sum1 =
+                fma(FLOAT_TYPE(b10.x), FLOAT_TYPE((su1 &   1u) != 0u ? -u1a.x : u1a.x),
+                fma(FLOAT_TYPE(b10.y), FLOAT_TYPE((su1 &   2u) != 0u ? -u1a.y : u1a.y),
+                fma(FLOAT_TYPE(b10.z), FLOAT_TYPE((su1 &   4u) != 0u ? -u1a.z : u1a.z),
+                fma(FLOAT_TYPE(b10.w), FLOAT_TYPE((su1 &   8u) != 0u ? -u1a.w : u1a.w),
+                fma(FLOAT_TYPE(b14.x), FLOAT_TYPE((su1 &  16u) != 0u ? -u1b.x : u1b.x),
+                fma(FLOAT_TYPE(b14.y), FLOAT_TYPE((su1 &  32u) != 0u ? -u1b.y : u1b.y),
+                fma(FLOAT_TYPE(b14.z), FLOAT_TYPE((su1 &  64u) != 0u ? -u1b.z : u1b.z),
+                fma(FLOAT_TYPE(b14.w), FLOAT_TYPE((su1 & 128u) != 0u ? -u1b.w : u1b.w),
+                sum0))))))));
+            temp_u[n] = fma(FLOAT_TYPE(db_u), sum1, temp_u[n]);
         }
         ibi += num_blocks_per_row;
     }
@@ -111,60 +144,93 @@ void calc_superblock_vram(const uint a_offset, const uint b_offset, const uint i
 void calc_superblock_cold(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 16u * itid;
     const uint nibble_shift = 4u * (itid & 1u);
-    const uint ib32 = itid / 2u;
-    const uint b_base = (b_offset + y_idx) / 4u;
+    const uint ib32 = itid >> 1;
+    const uint b_base = (b_offset + y_idx) >> 2;
+
+    const vec4 b00 = vec4(data_b_v4[b_base + 0u]);
+    const vec4 b04 = vec4(data_b_v4[b_base + 1u]);
+    const vec4 b10 = vec4(data_b_v4[b_base + 2u]);
+    const vec4 b14 = vec4(data_b_v4[b_base + 3u]);
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-        const float d_g = float(data_a_gate_cold[ibi].d);
-        const uint scale_g = (data_a_gate_cold[ibi].scales[ib32] >> nibble_shift) & 0xFu;
-        const float db_g = d_g * (0.5f + float(scale_g)) * 0.25f;
-        const uint qh_g = data_a_gate_cold[ibi].qh[ib32];
-        const u8vec2 qs16_g = unpack8(uint32_t(data_a_gate_cold_packed16[ibi].qs[itid])).xy;
-        const u8vec2 sign16_g = unpack8(uint32_t(data_a_gate_cold_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
+        {
+            const float d_g = float(data_a_gate_cold[ibi].d);
+            const uint scale_g = (data_a_gate_cold[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            const float db_g = d_g * (0.5f + float(scale_g)) * 0.25f;
+            const uint qh_g = data_a_gate_cold[ibi].qh[ib32];
+            const u8vec2 qs16_g = unpack8(uint32_t(data_a_gate_cold_packed16[ibi].qs[itid])).xy;
+            const u8vec2 sign16_g = unpack8(uint32_t(data_a_gate_cold_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
 
-        const float d_u = float(data_a_up_cold[ibi].d);
-        const uint scale_u = (data_a_up_cold[ibi].scales[ib32] >> nibble_shift) & 0xFu;
-        const float db_u = d_u * (0.5f + float(scale_u)) * 0.25f;
-        const uint qh_u = data_a_up_cold[ibi].qh[ib32];
-        const u8vec2 qs16_u = unpack8(uint32_t(data_a_up_cold_packed16[ibi].qs[itid])).xy;
-        const u8vec2 sign16_u = unpack8(uint32_t(data_a_up_cold_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
-
-        [[unroll]] for (uint l = 0u; l < 2u; ++l) {
-            const vec4 b0 = vec4(data_b_v4[b_base + 2u * l + 0u]);
-            const vec4 b4 = vec4(data_b_v4[b_base + 2u * l + 1u]);
-
-            const uint8_t sg = sign16_g[l];
-            const uvec2 gg = iq2s_grid[uint(qs16_g[l]) | ((qh_g << (8u - nibble_shift - 2u * l)) & 0x300u)];
-            const vec4 g0 = vec4(unpack8(gg.x));
-            const vec4 g1 = vec4(unpack8(gg.y));
-            const FLOAT_TYPE sum_g =
-                fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sg &   1u) != 0u ? -g0.x : g0.x),
-                fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sg &   2u) != 0u ? -g0.y : g0.y),
-                fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sg &   4u) != 0u ? -g0.z : g0.z),
-                fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sg &   8u) != 0u ? -g0.w : g0.w),
-                fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sg &  16u) != 0u ? -g1.x : g1.x),
-                fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sg &  32u) != 0u ? -g1.y : g1.y),
-                fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sg &  64u) != 0u ? -g1.z : g1.z),
-                fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sg & 128u) != 0u ? -g1.w : g1.w),
+            const uint8_t sg0 = sign16_g.x;
+            const uvec2 gg0 = iq2s_grid[uint(qs16_g.x) | ((qh_g << (8u - nibble_shift)) & 0x300u)];
+            const vec4 g0a = vec4(unpack8(gg0.x));
+            const vec4 g0b = vec4(unpack8(gg0.y));
+            const FLOAT_TYPE sum0 =
+                fma(FLOAT_TYPE(b00.x), FLOAT_TYPE((sg0 &   1u) != 0u ? -g0a.x : g0a.x),
+                fma(FLOAT_TYPE(b00.y), FLOAT_TYPE((sg0 &   2u) != 0u ? -g0a.y : g0a.y),
+                fma(FLOAT_TYPE(b00.z), FLOAT_TYPE((sg0 &   4u) != 0u ? -g0a.z : g0a.z),
+                fma(FLOAT_TYPE(b00.w), FLOAT_TYPE((sg0 &   8u) != 0u ? -g0a.w : g0a.w),
+                fma(FLOAT_TYPE(b04.x), FLOAT_TYPE((sg0 &  16u) != 0u ? -g0b.x : g0b.x),
+                fma(FLOAT_TYPE(b04.y), FLOAT_TYPE((sg0 &  32u) != 0u ? -g0b.y : g0b.y),
+                fma(FLOAT_TYPE(b04.z), FLOAT_TYPE((sg0 &  64u) != 0u ? -g0b.z : g0b.z),
+                fma(FLOAT_TYPE(b04.w), FLOAT_TYPE((sg0 & 128u) != 0u ? -g0b.w : g0b.w),
                 FLOAT_TYPE(0.0)))))))));
-            temp_g[n] = fma(db_g, sum_g, temp_g[n]);
 
-            const uint8_t su = sign16_u[l];
-            const uvec2 gu = iq2s_grid[uint(qs16_u[l]) | ((qh_u << (8u - nibble_shift - 2u * l)) & 0x300u)];
-            const vec4 u0 = vec4(unpack8(gu.x));
-            const vec4 u1 = vec4(unpack8(gu.y));
-            const FLOAT_TYPE sum_u =
-                fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((su &   1u) != 0u ? -u0.x : u0.x),
-                fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((su &   2u) != 0u ? -u0.y : u0.y),
-                fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((su &   4u) != 0u ? -u0.z : u0.z),
-                fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((su &   8u) != 0u ? -u0.w : u0.w),
-                fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((su &  16u) != 0u ? -u1.x : u1.x),
-                fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((su &  32u) != 0u ? -u1.y : u1.y),
-                fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((su &  64u) != 0u ? -u1.z : u1.z),
-                fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((su & 128u) != 0u ? -u1.w : u1.w),
+            const uint8_t sg1 = sign16_g.y;
+            const uvec2 gg1 = iq2s_grid[uint(qs16_g.y) | ((qh_g << (6u - nibble_shift)) & 0x300u)];
+            const vec4 g1a = vec4(unpack8(gg1.x));
+            const vec4 g1b = vec4(unpack8(gg1.y));
+            const FLOAT_TYPE sum1 =
+                fma(FLOAT_TYPE(b10.x), FLOAT_TYPE((sg1 &   1u) != 0u ? -g1a.x : g1a.x),
+                fma(FLOAT_TYPE(b10.y), FLOAT_TYPE((sg1 &   2u) != 0u ? -g1a.y : g1a.y),
+                fma(FLOAT_TYPE(b10.z), FLOAT_TYPE((sg1 &   4u) != 0u ? -g1a.z : g1a.z),
+                fma(FLOAT_TYPE(b10.w), FLOAT_TYPE((sg1 &   8u) != 0u ? -g1a.w : g1a.w),
+                fma(FLOAT_TYPE(b14.x), FLOAT_TYPE((sg1 &  16u) != 0u ? -g1b.x : g1b.x),
+                fma(FLOAT_TYPE(b14.y), FLOAT_TYPE((sg1 &  32u) != 0u ? -g1b.y : g1b.y),
+                fma(FLOAT_TYPE(b14.z), FLOAT_TYPE((sg1 &  64u) != 0u ? -g1b.z : g1b.z),
+                fma(FLOAT_TYPE(b14.w), FLOAT_TYPE((sg1 & 128u) != 0u ? -g1b.w : g1b.w),
+                sum0))))))));
+            temp_g[n] = fma(FLOAT_TYPE(db_g), sum1, temp_g[n]);
+        }
+        {
+            const float d_u = float(data_a_up_cold[ibi].d);
+            const uint scale_u = (data_a_up_cold[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            const float db_u = d_u * (0.5f + float(scale_u)) * 0.25f;
+            const uint qh_u = data_a_up_cold[ibi].qh[ib32];
+            const u8vec2 qs16_u = unpack8(uint32_t(data_a_up_cold_packed16[ibi].qs[itid])).xy;
+            const u8vec2 sign16_u = unpack8(uint32_t(data_a_up_cold_packed16[ibi].qs[QUANT_K / 16u + itid])).xy;
+
+            const uint8_t su0 = sign16_u.x;
+            const uvec2 gu0 = iq2s_grid[uint(qs16_u.x) | ((qh_u << (8u - nibble_shift)) & 0x300u)];
+            const vec4 u0a = vec4(unpack8(gu0.x));
+            const vec4 u0b = vec4(unpack8(gu0.y));
+            const FLOAT_TYPE sum0 =
+                fma(FLOAT_TYPE(b00.x), FLOAT_TYPE((su0 &   1u) != 0u ? -u0a.x : u0a.x),
+                fma(FLOAT_TYPE(b00.y), FLOAT_TYPE((su0 &   2u) != 0u ? -u0a.y : u0a.y),
+                fma(FLOAT_TYPE(b00.z), FLOAT_TYPE((su0 &   4u) != 0u ? -u0a.z : u0a.z),
+                fma(FLOAT_TYPE(b00.w), FLOAT_TYPE((su0 &   8u) != 0u ? -u0a.w : u0a.w),
+                fma(FLOAT_TYPE(b04.x), FLOAT_TYPE((su0 &  16u) != 0u ? -u0b.x : u0b.x),
+                fma(FLOAT_TYPE(b04.y), FLOAT_TYPE((su0 &  32u) != 0u ? -u0b.y : u0b.y),
+                fma(FLOAT_TYPE(b04.z), FLOAT_TYPE((su0 &  64u) != 0u ? -u0b.z : u0b.z),
+                fma(FLOAT_TYPE(b04.w), FLOAT_TYPE((su0 & 128u) != 0u ? -u0b.w : u0b.w),
                 FLOAT_TYPE(0.0)))))))));
-            temp_u[n] = fma(db_u, sum_u, temp_u[n]);
+
+            const uint8_t su1 = sign16_u.y;
+            const uvec2 gu1 = iq2s_grid[uint(qs16_u.y) | ((qh_u << (6u - nibble_shift)) & 0x300u)];
+            const vec4 u1a = vec4(unpack8(gu1.x));
+            const vec4 u1b = vec4(unpack8(gu1.y));
+            const FLOAT_TYPE sum1 =
+                fma(FLOAT_TYPE(b10.x), FLOAT_TYPE((su1 &   1u) != 0u ? -u1a.x : u1a.x),
+                fma(FLOAT_TYPE(b10.y), FLOAT_TYPE((su1 &   2u) != 0u ? -u1a.y : u1a.y),
+                fma(FLOAT_TYPE(b10.z), FLOAT_TYPE((su1 &   4u) != 0u ? -u1a.z : u1a.z),
+                fma(FLOAT_TYPE(b10.w), FLOAT_TYPE((su1 &   8u) != 0u ? -u1a.w : u1a.w),
+                fma(FLOAT_TYPE(b14.x), FLOAT_TYPE((su1 &  16u) != 0u ? -u1b.x : u1b.x),
+                fma(FLOAT_TYPE(b14.y), FLOAT_TYPE((su1 &  32u) != 0u ? -u1b.y : u1b.y),
+                fma(FLOAT_TYPE(b14.z), FLOAT_TYPE((su1 &  64u) != 0u ? -u1b.z : u1b.z),
+                fma(FLOAT_TYPE(b14.w), FLOAT_TYPE((su1 & 128u) != 0u ? -u1b.w : u1b.w),
+                sum0))))))));
+            temp_u[n] = fma(FLOAT_TYPE(db_u), sum1, temp_u[n]);
         }
         ibi += num_blocks_per_row;
     }
@@ -173,7 +239,6 @@ void calc_superblock_cold(const uint a_offset, const uint b_offset, const uint i
 void main() {
     init_iq_shmem(gl_WorkGroupSize);
 
-    // Multi-wave LDS share: N_WAVES = BLOCK_SIZE / 64 waves share ONE 8 KiB iq2s_grid!
     const uint n_waves = BLOCK_SIZE >> 6;
     const uint wave_id = gl_LocalInvocationID.x >> 6;
     const uint tid     = gl_LocalInvocationID.x & 63u;

@@ -36,7 +36,7 @@ layout (push_constant) uniform parameter
     uint nbi1;
 } p;
 
-layout (constant_id = 0) const uint BLOCK_SIZE = 64;
+layout (constant_id = 0) const uint BLOCK_SIZE = 256;
 layout (constant_id = 1) const uint NUM_ROWS = 4;
 
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -48,60 +48,92 @@ const uint TPB = 16u;
 
 void calc_superblock_vram(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 16u * itid;
-    const uint ib32 = itid / 2u;
-    const uint b_base = (b_offset + y_idx) / 4u;
+    const uint ib32 = itid >> 1;
+    const uint sub2 = 2u * (itid & 1u);
+    const uint b_base = (b_offset + y_idx) >> 2;
+
+    const vec4 b00 = vec4(data_b_v4[b_base + 0u]);
+    const vec4 b04 = vec4(data_b_v4[b_base + 1u]);
+    const vec4 b10 = vec4(data_b_v4[b_base + 2u]);
+    const vec4 b14 = vec4(data_b_v4[b_base + 3u]);
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-        const float d_g = float(data_a_gate[ibi].d);
-        const uint ss_g = pack32(u16vec2(
-            data_a_gate_packed16[ibi].qs[4u * ib32 + 2u],
-            data_a_gate_packed16[ibi].qs[4u * ib32 + 3u]));
-        const float db_g = d_g * 0.25f * (0.5f + float(ss_g >> 28));
-
-        const float d_u = float(data_a_up[ibi].d);
-        const uint ss_u = pack32(u16vec2(
-            data_a_up_packed16[ibi].qs[4u * ib32 + 2u],
-            data_a_up_packed16[ibi].qs[4u * ib32 + 3u]));
-        const float db_u = d_u * 0.25f * (0.5f + float(ss_u >> 28));
-
-        [[unroll]] for (uint l = 0u; l < 2u; ++l) {
-            const vec4 b0 = vec4(data_b_v4[b_base + 2u * l + 0u]);
-            const vec4 b4 = vec4(data_b_v4[b_base + 2u * l + 1u]);
-
-            const uint qs_g = data_a_gate[ibi].qs[8u * ib32 + 2u * (itid & 1u) + l];
-            const uint sg = bitfieldExtract(ss_g, 7 * int(2u * (itid & 1u) + l), 7);
-            const uint sg7 = bitCount(sg);
-            const vec4 g0 = vec4(unpack8(iq2xxs_grid[qs_g].x));
-            const vec4 g1 = vec4(unpack8(iq2xxs_grid[qs_g].y));
-            const FLOAT_TYPE sum_g =
-                fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sg  &  1u) != 0u ? -g0.x : g0.x),
-                fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sg  &  2u) != 0u ? -g0.y : g0.y),
-                fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sg  &  4u) != 0u ? -g0.z : g0.z),
-                fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sg  &  8u) != 0u ? -g0.w : g0.w),
-                fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sg  & 16u) != 0u ? -g1.x : g1.x),
-                fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sg  & 32u) != 0u ? -g1.y : g1.y),
-                fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sg  & 64u) != 0u ? -g1.z : g1.z),
-                fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sg7 &  1u) != 0u ? -g1.w : g1.w),
+        {
+            const float d_g = float(data_a_gate[ibi].d);
+            const uint ss_g = pack32(u16vec2(
+                data_a_gate_packed16[ibi].qs[4u * ib32 + 2u],
+                data_a_gate_packed16[ibi].qs[4u * ib32 + 3u]));
+            const float db_g = d_g * 0.25f * (0.5f + float(ss_g >> 28));
+            const uint qs0 = data_a_gate[ibi].qs[8u * ib32 + sub2 + 0u];
+            const uint s0 = bitfieldExtract(ss_g, 7 * int(sub2 + 0u), 7);
+            const uint s0_7 = bitCount(s0);
+            const vec4 g0a = vec4(unpack8(iq2xxs_grid[qs0].x));
+            const vec4 g0b = vec4(unpack8(iq2xxs_grid[qs0].y));
+            const FLOAT_TYPE sum0 =
+                fma(FLOAT_TYPE(b00.x), FLOAT_TYPE((s0   &  1u) != 0u ? -g0a.x : g0a.x),
+                fma(FLOAT_TYPE(b00.y), FLOAT_TYPE((s0   &  2u) != 0u ? -g0a.y : g0a.y),
+                fma(FLOAT_TYPE(b00.z), FLOAT_TYPE((s0   &  4u) != 0u ? -g0a.z : g0a.z),
+                fma(FLOAT_TYPE(b00.w), FLOAT_TYPE((s0   &  8u) != 0u ? -g0a.w : g0a.w),
+                fma(FLOAT_TYPE(b04.x), FLOAT_TYPE((s0   & 16u) != 0u ? -g0b.x : g0b.x),
+                fma(FLOAT_TYPE(b04.y), FLOAT_TYPE((s0   & 32u) != 0u ? -g0b.y : g0b.y),
+                fma(FLOAT_TYPE(b04.z), FLOAT_TYPE((s0   & 64u) != 0u ? -g0b.z : g0b.z),
+                fma(FLOAT_TYPE(b04.w), FLOAT_TYPE((s0_7 &  1u) != 0u ? -g0b.w : g0b.w),
                 FLOAT_TYPE(0.0)))))))));
-            temp_g[n] = fma(db_g, sum_g, temp_g[n]);
-
-            const uint qs_u = data_a_up[ibi].qs[8u * ib32 + 2u * (itid & 1u) + l];
-            const uint su = bitfieldExtract(ss_u, 7 * int(2u * (itid & 1u) + l), 7);
-            const uint su7 = bitCount(su);
-            const vec4 u0 = vec4(unpack8(iq2xxs_grid[qs_u].x));
-            const vec4 u1 = vec4(unpack8(iq2xxs_grid[qs_u].y));
-            const FLOAT_TYPE sum_u =
-                fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((su  &  1u) != 0u ? -u0.x : u0.x),
-                fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((su  &  2u) != 0u ? -u0.y : u0.y),
-                fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((su  &  4u) != 0u ? -u0.z : u0.z),
-                fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((su  &  8u) != 0u ? -u0.w : u0.w),
-                fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((su  & 16u) != 0u ? -u1.x : u1.x),
-                fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((su  & 32u) != 0u ? -u1.y : u1.y),
-                fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((su  & 64u) != 0u ? -u1.z : u1.z),
-                fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((su7 &  1u) != 0u ? -u1.w : u1.w),
+            const uint qs1 = data_a_gate[ibi].qs[8u * ib32 + sub2 + 1u];
+            const uint s1 = bitfieldExtract(ss_g, 7 * int(sub2 + 1u), 7);
+            const uint s1_7 = bitCount(s1);
+            const vec4 g1a = vec4(unpack8(iq2xxs_grid[qs1].x));
+            const vec4 g1b = vec4(unpack8(iq2xxs_grid[qs1].y));
+            const FLOAT_TYPE sum1 =
+                fma(FLOAT_TYPE(b10.x), FLOAT_TYPE((s1   &  1u) != 0u ? -g1a.x : g1a.x),
+                fma(FLOAT_TYPE(b10.y), FLOAT_TYPE((s1   &  2u) != 0u ? -g1a.y : g1a.y),
+                fma(FLOAT_TYPE(b10.z), FLOAT_TYPE((s1   &  4u) != 0u ? -g1a.z : g1a.z),
+                fma(FLOAT_TYPE(b10.w), FLOAT_TYPE((s1   &  8u) != 0u ? -g1a.w : g1a.w),
+                fma(FLOAT_TYPE(b14.x), FLOAT_TYPE((s1   & 16u) != 0u ? -g1b.x : g1b.x),
+                fma(FLOAT_TYPE(b14.y), FLOAT_TYPE((s1   & 32u) != 0u ? -g1b.y : g1b.y),
+                fma(FLOAT_TYPE(b14.z), FLOAT_TYPE((s1   & 64u) != 0u ? -g1b.z : g1b.z),
+                fma(FLOAT_TYPE(b14.w), FLOAT_TYPE((s1_7 &  1u) != 0u ? -g1b.w : g1b.w),
+                sum0))))))));
+            temp_g[n] = fma(FLOAT_TYPE(db_g), sum1, temp_g[n]);
+        }
+        {
+            const float d_u = float(data_a_up[ibi].d);
+            const uint ss_u = pack32(u16vec2(
+                data_a_up_packed16[ibi].qs[4u * ib32 + 2u],
+                data_a_up_packed16[ibi].qs[4u * ib32 + 3u]));
+            const float db_u = d_u * 0.25f * (0.5f + float(ss_u >> 28));
+            const uint qs0 = data_a_up[ibi].qs[8u * ib32 + sub2 + 0u];
+            const uint s0 = bitfieldExtract(ss_u, 7 * int(sub2 + 0u), 7);
+            const uint s0_7 = bitCount(s0);
+            const vec4 u0a = vec4(unpack8(iq2xxs_grid[qs0].x));
+            const vec4 u0b = vec4(unpack8(iq2xxs_grid[qs0].y));
+            const FLOAT_TYPE sum0 =
+                fma(FLOAT_TYPE(b00.x), FLOAT_TYPE((s0   &  1u) != 0u ? -u0a.x : u0a.x),
+                fma(FLOAT_TYPE(b00.y), FLOAT_TYPE((s0   &  2u) != 0u ? -u0a.y : u0a.y),
+                fma(FLOAT_TYPE(b00.z), FLOAT_TYPE((s0   &  4u) != 0u ? -u0a.z : u0a.z),
+                fma(FLOAT_TYPE(b00.w), FLOAT_TYPE((s0   &  8u) != 0u ? -u0a.w : u0a.w),
+                fma(FLOAT_TYPE(b04.x), FLOAT_TYPE((s0   & 16u) != 0u ? -u0b.x : u0b.x),
+                fma(FLOAT_TYPE(b04.y), FLOAT_TYPE((s0   & 32u) != 0u ? -u0b.y : u0b.y),
+                fma(FLOAT_TYPE(b04.z), FLOAT_TYPE((s0   & 64u) != 0u ? -u0b.z : u0b.z),
+                fma(FLOAT_TYPE(b04.w), FLOAT_TYPE((s0_7 &  1u) != 0u ? -u0b.w : u0b.w),
                 FLOAT_TYPE(0.0)))))))));
-            temp_u[n] = fma(db_u, sum_u, temp_u[n]);
+            const uint qs1 = data_a_up[ibi].qs[8u * ib32 + sub2 + 1u];
+            const uint s1 = bitfieldExtract(ss_u, 7 * int(sub2 + 1u), 7);
+            const uint s1_7 = bitCount(s1);
+            const vec4 u1a = vec4(unpack8(iq2xxs_grid[qs1].x));
+            const vec4 u1b = vec4(unpack8(iq2xxs_grid[qs1].y));
+            const FLOAT_TYPE sum1 =
+                fma(FLOAT_TYPE(b10.x), FLOAT_TYPE((s1   &  1u) != 0u ? -u1a.x : u1a.x),
+                fma(FLOAT_TYPE(b10.y), FLOAT_TYPE((s1   &  2u) != 0u ? -u1a.y : u1a.y),
+                fma(FLOAT_TYPE(b10.z), FLOAT_TYPE((s1   &  4u) != 0u ? -u1a.z : u1a.z),
+                fma(FLOAT_TYPE(b10.w), FLOAT_TYPE((s1   &  8u) != 0u ? -u1a.w : u1a.w),
+                fma(FLOAT_TYPE(b14.x), FLOAT_TYPE((s1   & 16u) != 0u ? -u1b.x : u1b.x),
+                fma(FLOAT_TYPE(b14.y), FLOAT_TYPE((s1   & 32u) != 0u ? -u1b.y : u1b.y),
+                fma(FLOAT_TYPE(b14.z), FLOAT_TYPE((s1   & 64u) != 0u ? -u1b.z : u1b.z),
+                fma(FLOAT_TYPE(b14.w), FLOAT_TYPE((s1_7 &  1u) != 0u ? -u1b.w : u1b.w),
+                sum0))))))));
+            temp_u[n] = fma(FLOAT_TYPE(db_u), sum1, temp_u[n]);
         }
         ibi += num_blocks_per_row;
     }
@@ -109,70 +141,108 @@ void calc_superblock_vram(const uint a_offset, const uint b_offset, const uint i
 
 void calc_superblock_cold(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 16u * itid;
-    const uint ib32 = itid / 2u;
-    const uint b_base = (b_offset + y_idx) / 4u;
+    const uint ib32 = itid >> 1;
+    const uint sub2 = 2u * (itid & 1u);
+    const uint b_base = (b_offset + y_idx) >> 2;
+
+    const vec4 b00 = vec4(data_b_v4[b_base + 0u]);
+    const vec4 b04 = vec4(data_b_v4[b_base + 1u]);
+    const vec4 b10 = vec4(data_b_v4[b_base + 2u]);
+    const vec4 b14 = vec4(data_b_v4[b_base + 3u]);
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-        const float d_g = float(data_a_gate_cold[ibi].d);
-        const uint ss_g = pack32(u16vec2(
-            data_a_gate_cold_packed16[ibi].qs[4u * ib32 + 2u],
-            data_a_gate_cold_packed16[ibi].qs[4u * ib32 + 3u]));
-        const float db_g = d_g * 0.25f * (0.5f + float(ss_g >> 28));
-
-        const float d_u = float(data_a_up_cold[ibi].d);
-        const uint ss_u = pack32(u16vec2(
-            data_a_up_cold_packed16[ibi].qs[4u * ib32 + 2u],
-            data_a_up_cold_packed16[ibi].qs[4u * ib32 + 3u]));
-        const float db_u = d_u * 0.25f * (0.5f + float(ss_u >> 28));
-
-        [[unroll]] for (uint l = 0u; l < 2u; ++l) {
-            const vec4 b0 = vec4(data_b_v4[b_base + 2u * l + 0u]);
-            const vec4 b4 = vec4(data_b_v4[b_base + 2u * l + 1u]);
-
-            const uint qs_g = data_a_gate_cold[ibi].qs[8u * ib32 + 2u * (itid & 1u) + l];
-            const uint sg = bitfieldExtract(ss_g, 7 * int(2u * (itid & 1u) + l), 7);
-            const uint sg7 = bitCount(sg);
-            const vec4 g0 = vec4(unpack8(iq2xxs_grid[qs_g].x));
-            const vec4 g1 = vec4(unpack8(iq2xxs_grid[qs_g].y));
-            const FLOAT_TYPE sum_g =
-                fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sg  &  1u) != 0u ? -g0.x : g0.x),
-                fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sg  &  2u) != 0u ? -g0.y : g0.y),
-                fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sg  &  4u) != 0u ? -g0.z : g0.z),
-                fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sg  &  8u) != 0u ? -g0.w : g0.w),
-                fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sg  & 16u) != 0u ? -g1.x : g1.x),
-                fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sg  & 32u) != 0u ? -g1.y : g1.y),
-                fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sg  & 64u) != 0u ? -g1.z : g1.z),
-                fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sg7 &  1u) != 0u ? -g1.w : g1.w),
+        {
+            const float d_g = float(data_a_gate_cold[ibi].d);
+            const uint ss_g = pack32(u16vec2(
+                data_a_gate_cold_packed16[ibi].qs[4u * ib32 + 2u],
+                data_a_gate_cold_packed16[ibi].qs[4u * ib32 + 3u]));
+            const float db_g = d_g * 0.25f * (0.5f + float(ss_g >> 28));
+            const uint qs0 = data_a_gate_cold[ibi].qs[8u * ib32 + sub2 + 0u];
+            const uint s0 = bitfieldExtract(ss_g, 7 * int(sub2 + 0u), 7);
+            const uint s0_7 = bitCount(s0);
+            const vec4 g0a = vec4(unpack8(iq2xxs_grid[qs0].x));
+            const vec4 g0b = vec4(unpack8(iq2xxs_grid[qs0].y));
+            const FLOAT_TYPE sum0 =
+                fma(FLOAT_TYPE(b00.x), FLOAT_TYPE((s0   &  1u) != 0u ? -g0a.x : g0a.x),
+                fma(FLOAT_TYPE(b00.y), FLOAT_TYPE((s0   &  2u) != 0u ? -g0a.y : g0a.y),
+                fma(FLOAT_TYPE(b00.z), FLOAT_TYPE((s0   &  4u) != 0u ? -g0a.z : g0a.z),
+                fma(FLOAT_TYPE(b00.w), FLOAT_TYPE((s0   &  8u) != 0u ? -g0a.w : g0a.w),
+                fma(FLOAT_TYPE(b04.x), FLOAT_TYPE((s0   & 16u) != 0u ? -g0b.x : g0b.x),
+                fma(FLOAT_TYPE(b04.y), FLOAT_TYPE((s0   & 32u) != 0u ? -g0b.y : g0b.y),
+                fma(FLOAT_TYPE(b04.z), FLOAT_TYPE((s0   & 64u) != 0u ? -g0b.z : g0b.z),
+                fma(FLOAT_TYPE(b04.w), FLOAT_TYPE((s0_7 &  1u) != 0u ? -g0b.w : g0b.w),
                 FLOAT_TYPE(0.0)))))))));
-            temp_g[n] = fma(db_g, sum_g, temp_g[n]);
-
-            const uint qs_u = data_a_up_cold[ibi].qs[8u * ib32 + 2u * (itid & 1u) + l];
-            const uint su = bitfieldExtract(ss_u, 7 * int(2u * (itid & 1u) + l), 7);
-            const uint su7 = bitCount(su);
-            const vec4 u0 = vec4(unpack8(iq2xxs_grid[qs_u].x));
-            const vec4 u1 = vec4(unpack8(iq2xxs_grid[qs_u].y));
-            const FLOAT_TYPE sum_u =
-                fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((su  &  1u) != 0u ? -u0.x : u0.x),
-                fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((su  &  2u) != 0u ? -u0.y : u0.y),
-                fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((su  &  4u) != 0u ? -u0.z : u0.z),
-                fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((su  &  8u) != 0u ? -u0.w : u0.w),
-                fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((su  & 16u) != 0u ? -u1.x : u1.x),
-                fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((su  & 32u) != 0u ? -u1.y : u1.y),
-                fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((su  & 64u) != 0u ? -u1.z : u1.z),
-                fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((su7 &  1u) != 0u ? -u1.w : u1.w),
+            const uint qs1 = data_a_gate_cold[ibi].qs[8u * ib32 + sub2 + 1u];
+            const uint s1 = bitfieldExtract(ss_g, 7 * int(sub2 + 1u), 7);
+            const uint s1_7 = bitCount(s1);
+            const vec4 g1a = vec4(unpack8(iq2xxs_grid[qs1].x));
+            const vec4 g1b = vec4(unpack8(iq2xxs_grid[qs1].y));
+            const FLOAT_TYPE sum1 =
+                fma(FLOAT_TYPE(b10.x), FLOAT_TYPE((s1   &  1u) != 0u ? -g1a.x : g1a.x),
+                fma(FLOAT_TYPE(b10.y), FLOAT_TYPE((s1   &  2u) != 0u ? -g1a.y : g1a.y),
+                fma(FLOAT_TYPE(b10.z), FLOAT_TYPE((s1   &  4u) != 0u ? -g1a.z : g1a.z),
+                fma(FLOAT_TYPE(b10.w), FLOAT_TYPE((s1   &  8u) != 0u ? -g1a.w : g1a.w),
+                fma(FLOAT_TYPE(b14.x), FLOAT_TYPE((s1   & 16u) != 0u ? -g1b.x : g1b.x),
+                fma(FLOAT_TYPE(b14.y), FLOAT_TYPE((s1   & 32u) != 0u ? -g1b.y : g1b.y),
+                fma(FLOAT_TYPE(b14.z), FLOAT_TYPE((s1   & 64u) != 0u ? -g1b.z : g1b.z),
+                fma(FLOAT_TYPE(b14.w), FLOAT_TYPE((s1_7 &  1u) != 0u ? -g1b.w : g1b.w),
+                sum0))))))));
+            temp_g[n] = fma(FLOAT_TYPE(db_g), sum1, temp_g[n]);
+        }
+        {
+            const float d_u = float(data_a_up_cold[ibi].d);
+            const uint ss_u = pack32(u16vec2(
+                data_a_up_cold_packed16[ibi].qs[4u * ib32 + 2u],
+                data_a_up_cold_packed16[ibi].qs[4u * ib32 + 3u]));
+            const float db_u = d_u * 0.25f * (0.5f + float(ss_u >> 28));
+            const uint qs0 = data_a_up_cold[ibi].qs[8u * ib32 + sub2 + 0u];
+            const uint s0 = bitfieldExtract(ss_u, 7 * int(sub2 + 0u), 7);
+            const uint s0_7 = bitCount(s0);
+            const vec4 u0a = vec4(unpack8(iq2xxs_grid[qs0].x));
+            const vec4 u0b = vec4(unpack8(iq2xxs_grid[qs0].y));
+            const FLOAT_TYPE sum0 =
+                fma(FLOAT_TYPE(b00.x), FLOAT_TYPE((s0   &  1u) != 0u ? -u0a.x : u0a.x),
+                fma(FLOAT_TYPE(b00.y), FLOAT_TYPE((s0   &  2u) != 0u ? -u0a.y : u0a.y),
+                fma(FLOAT_TYPE(b00.z), FLOAT_TYPE((s0   &  4u) != 0u ? -u0a.z : u0a.z),
+                fma(FLOAT_TYPE(b00.w), FLOAT_TYPE((s0   &  8u) != 0u ? -u0a.w : u0a.w),
+                fma(FLOAT_TYPE(b04.x), FLOAT_TYPE((s0   & 16u) != 0u ? -u0b.x : u0b.x),
+                fma(FLOAT_TYPE(b04.y), FLOAT_TYPE((s0   & 32u) != 0u ? -u0b.y : u0b.y),
+                fma(FLOAT_TYPE(b04.z), FLOAT_TYPE((s0   & 64u) != 0u ? -u0b.z : u0b.z),
+                fma(FLOAT_TYPE(b04.w), FLOAT_TYPE((s0_7 &  1u) != 0u ? -u0b.w : u0b.w),
                 FLOAT_TYPE(0.0)))))))));
-            temp_u[n] = fma(db_u, sum_u, temp_u[n]);
+            const uint qs1 = data_a_up_cold[ibi].qs[8u * ib32 + sub2 + 1u];
+            const uint s1 = bitfieldExtract(ss_u, 7 * int(sub2 + 1u), 7);
+            const uint s1_7 = bitCount(s1);
+            const vec4 u1a = vec4(unpack8(iq2xxs_grid[qs1].x));
+            const vec4 u1b = vec4(unpack8(iq2xxs_grid[qs1].y));
+            const FLOAT_TYPE sum1 =
+                fma(FLOAT_TYPE(b10.x), FLOAT_TYPE((s1   &  1u) != 0u ? -u1a.x : u1a.x),
+                fma(FLOAT_TYPE(b10.y), FLOAT_TYPE((s1   &  2u) != 0u ? -u1a.y : u1a.y),
+                fma(FLOAT_TYPE(b10.z), FLOAT_TYPE((s1   &  4u) != 0u ? -u1a.z : u1a.z),
+                fma(FLOAT_TYPE(b10.w), FLOAT_TYPE((s1   &  8u) != 0u ? -u1a.w : u1a.w),
+                fma(FLOAT_TYPE(b14.x), FLOAT_TYPE((s1   & 16u) != 0u ? -u1b.x : u1b.x),
+                fma(FLOAT_TYPE(b14.y), FLOAT_TYPE((s1   & 32u) != 0u ? -u1b.y : u1b.y),
+                fma(FLOAT_TYPE(b14.z), FLOAT_TYPE((s1   & 64u) != 0u ? -u1b.z : u1b.z),
+                fma(FLOAT_TYPE(b14.w), FLOAT_TYPE((s1_7 &  1u) != 0u ? -u1b.w : u1b.w),
+                sum0))))))));
+            temp_u[n] = fma(FLOAT_TYPE(db_u), sum1, temp_u[n]);
         }
         ibi += num_blocks_per_row;
     }
 }
 
 void main() {
+    init_iq_shmem(gl_WorkGroupSize);
+
+    const uint n_waves = BLOCK_SIZE >> 6;
+    const uint wave_id = gl_LocalInvocationID.x >> 6;
+    const uint tid     = gl_LocalInvocationID.x & 63u;
+
     const bool use_batch_z = (p.expert_i1 == 0xFFFFFFFFu);
     const uint cur_i1    = use_batch_z ? gl_WorkGroupID.z : p.expert_i1;
-    const uint first_row = NUM_ROWS * (use_batch_z ? gl_WorkGroupID.x : (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z));
-    init_iq_shmem(gl_WorkGroupSize);
+    const uint wg_row_id = use_batch_z ? gl_WorkGroupID.x : (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint first_row = NUM_ROWS * (wg_row_id * n_waves + wave_id);
     if (first_row >= p.stride_d) {
         return;
     }
@@ -189,8 +259,7 @@ void main() {
     const uint d_offset = expert_i0 * p.stride_d + cur_i1 * p.batch_stride_d;
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
-    const uint blocks_per_wg = gl_WorkGroupSize.x / TPB;
-    const uint tid  = gl_LocalInvocationID.x;
+    const uint blocks_per_wave = 64u / TPB;
     const uint itid = tid % TPB;
     const uint ix   = tid / TPB;
 
@@ -200,11 +269,11 @@ void main() {
     }
 
     if (expert_cold) {
-        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wave) {
             calc_superblock_cold(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
         }
     } else {
-        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wave) {
             calc_superblock_vram(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
         }
     }

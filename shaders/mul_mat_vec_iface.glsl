@@ -36,6 +36,9 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 
 layout (binding = 3) readonly buffer Fuse0 {D_TYPE data_fuse0[];};
 layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};
+#ifdef INDEXED_ROWS
+layout (binding = 4) readonly buffer RowIds {uint data_row_ids[];};
+#endif
 
 #ifdef MUL_MAT_ID
 layout (binding = 5) readonly buffer IDS {int data_ids[];};

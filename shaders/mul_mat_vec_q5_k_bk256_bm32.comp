@@ -39,7 +39,12 @@ void main() {
         acc[j] = FLOAT_TYPE(0.0);
     }
 
+#ifdef INDEXED_ROWS
+    const uint src_row = row_valid ? data_row_ids[row] : 0u;
+    uint ibi = a_offset + src_row * num_blocks_per_row;
+#else
     uint ibi = a_offset + row * num_blocks_per_row;
+#endif
     for (uint ib = 0u; ib < num_blocks_per_row; ++ib) {
         const uint b_elem = b_offset + ib * QUANT_K + tid;
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {

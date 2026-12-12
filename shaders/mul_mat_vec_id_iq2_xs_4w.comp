@@ -1,0 +1,135 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+#define USE_SUBGROUP_CLUSTERED 1
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+void calc_sb(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const bool is_cold) {
+    const uint y_idx = i * QUANT_K + 16u * itid;
+    const uint nibble_shift = 4u * (itid & 1u);
+    const uint ib32 = itid >> 1;
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+
+    const uint b_base0 = (b_offset + y_idx) >> 2;
+    const vec4 b00 = vec4(data_b_v4[b_base0 + 0u]);
+    const vec4 b04 = vec4(data_b_v4[b_base0 + 1u]);
+    const vec4 b10 = vec4(data_b_v4[b_base0 + 2u]);
+    const vec4 b14 = vec4(data_b_v4[b_base0 + 3u]);
+
+    [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+        float d; uint scale; uint qs0; uint qs1;
+        if (is_cold) {
+            d     = float(data_a_cold[ibi].d);
+            scale = (data_a_cold[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            qs0   = data_a_cold[ibi].qs[2u * itid + 0u];
+            qs1   = data_a_cold[ibi].qs[2u * itid + 1u];
+        } else {
+            d     = float(data_a[ibi].d);
+            scale = (data_a[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            qs0   = data_a[ibi].qs[2u * itid + 0u];
+            qs1   = data_a[ibi].qs[2u * itid + 1u];
+        }
+        const float db = d * (0.125f + float(scale) * 0.25f);
+
+        const uint s0 = qs0 >> 9;
+        const uint s0_7 = bitCount(s0);
+        const uvec2 g0 = iq2xs_grid[qs0 & 511u];
+        const vec4 g0a = vec4(unpack8(g0.x));
+        const vec4 g0b = vec4(unpack8(g0.y));
+
+        const uint s1 = qs1 >> 9;
+        const uint s1_7 = bitCount(s1);
+        const uvec2 g1 = iq2xs_grid[qs1 & 511u];
+        const vec4 g1a = vec4(unpack8(g1.x));
+        const vec4 g1b = vec4(unpack8(g1.y));
+
+        [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+            vec4 v00, v04, v10, v14;
+            if (j == 0u) {
+                v00 = b00; v04 = b04; v10 = b10; v14 = b14;
+            } else {
+                const uint bj = (j * p.batch_stride_b + b_offset + y_idx) >> 2;
+                v00 = vec4(data_b_v4[bj + 0u]);
+                v04 = vec4(data_b_v4[bj + 1u]);
+                v10 = vec4(data_b_v4[bj + 2u]);
+                v14 = vec4(data_b_v4[bj + 3u]);
+            }
+            const FLOAT_TYPE sum0 =
+                fma(FLOAT_TYPE(v00.x), FLOAT_TYPE((s0   &  1u) != 0u ? -g0a.x : g0a.x),
+                fma(FLOAT_TYPE(v00.y), FLOAT_TYPE((s0   &  2u) != 0u ? -g0a.y : g0a.y),
+                fma(FLOAT_TYPE(v00.z), FLOAT_TYPE((s0   &  4u) != 0u ? -g0a.z : g0a.z),
+                fma(FLOAT_TYPE(v00.w), FLOAT_TYPE((s0   &  8u) != 0u ? -g0a.w : g0a.w),
+                fma(FLOAT_TYPE(v04.x), FLOAT_TYPE((s0   & 16u) != 0u ? -g0b.x : g0b.x),
+                fma(FLOAT_TYPE(v04.y), FLOAT_TYPE((s0   & 32u) != 0u ? -g0b.y : g0b.y),
+                fma(FLOAT_TYPE(v04.z), FLOAT_TYPE((s0   & 64u) != 0u ? -g0b.z : g0b.z),
+                fma(FLOAT_TYPE(v04.w), FLOAT_TYPE((s0_7 &  1u) != 0u ? -g0b.w : g0b.w),
+                FLOAT_TYPE(0.0)))))))));
+            const FLOAT_TYPE sum1 =
+                fma(FLOAT_TYPE(v10.x), FLOAT_TYPE((s1   &  1u) != 0u ? -g1a.x : g1a.x),
+                fma(FLOAT_TYPE(v10.y), FLOAT_TYPE((s1   &  2u) != 0u ? -g1a.y : g1a.y),
+                fma(FLOAT_TYPE(v10.z), FLOAT_TYPE((s1   &  4u) != 0u ? -g1a.z : g1a.z),
+                fma(FLOAT_TYPE(v10.w), FLOAT_TYPE((s1   &  8u) != 0u ? -g1a.w : g1a.w),
+                fma(FLOAT_TYPE(v14.x), FLOAT_TYPE((s1   & 16u) != 0u ? -g1b.x : g1b.x),
+                fma(FLOAT_TYPE(v14.y), FLOAT_TYPE((s1   & 32u) != 0u ? -g1b.y : g1b.y),
+                fma(FLOAT_TYPE(v14.z), FLOAT_TYPE((s1   & 64u) != 0u ? -g1b.z : g1b.z),
+                fma(FLOAT_TYPE(v14.w), FLOAT_TYPE((s1_7 &  1u) != 0u ? -g1b.w : g1b.w),
+                sum0))))))));
+            temp[j][n] = fma(FLOAT_TYPE(db), sum1, temp[j][n]);
+        }
+        ibi += num_blocks_per_row;
+    }
+}
+
+void main() {
+    init_iq_shmem(gl_WorkGroupSize);
+
+    const uint n_waves = BLOCK_SIZE >> 6;
+    const uint wave_id = gl_LocalInvocationID.x >> 6;
+    const uint tid     = gl_LocalInvocationID.x & 63u;
+
+    const uint wg_row_id = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z;
+    const uint first_row = NUM_ROWS * (wg_row_id * n_waves + wave_id);
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    const uint num_rows = min(NUM_ROWS, p.stride_d - first_row);
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0.0);
+        }
+    }
+
+    if (num_blocks_per_row == 2u && num_rows == NUM_ROWS && (NUM_ROWS & 1u) == 0u) {
+        const uint h_rows = NUM_ROWS >> 1;
+        const uint hid = tid >> 5;
+        const uint ltid = tid & 31u;
+        const uint h_itid = ltid & 15u;
+        const uint h_i = ltid >> 4;
+        const uint h_first = first_row + hid * h_rows;
+        calc_sb(a_offset, b_offset, h_itid, h_i, 2u, h_first, h_rows, expert_cold);
+        reduce_result_cluster32(temp, d_offset, h_first, h_rows, ltid);
+        return;
+    }
+
+    const uint itid = tid & 15u;
+    const uint ix   = tid >> 4;
+    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += 4u) {
+        calc_sb(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows, expert_cold);
+    }
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}

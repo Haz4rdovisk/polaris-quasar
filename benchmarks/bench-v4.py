@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, sys, json, time, hashlib, pathlib, subprocess, urllib.request, argparse
+import os, sys, json, time, hashlib, pathlib, subprocess, threading, urllib.request, argparse
 
 ROOT = pathlib.Path.home() / "qwen4-ember-lab"
 DEFAULT_MODEL = pathlib.Path.home() / "models/Qwen4-ISTA-OPT/Qwen4-35B-A3B-ISTA-OPT-00001-of-00002.gguf"
@@ -14,6 +14,33 @@ PROMPTS = {
     "long80k": ((CORPUS / "ppl_qwen4.txt").read_text() + "\n\n") * 3,
     "code": (CORPUS / "eval_code.txt").read_text(),
     "sam": (CORPUS / "eval_code_edit.txt").read_text(),
+    "pt_think": (
+        "<|im_start|>system\nVocê é um arquiteto de sistemas especialista em GPUs AMD Polaris e inferência LLM. "
+        "Pense passo a passo e responda em português técnico preciso.<|im_end|>\n"
+        "<|im_start|>user\nExplique em detalhes a diferença entre alocação de cache MoE uniforme vs water-filling marginal "
+        "na RX 590 (8 GB GDDR5 + GTT PCIe 3.0) e proponha a fórmula de decisão para limitar o draft MTP quando a aceitação cai.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n"
+    ),
+    "sam_loop": (
+        "<|im_start|>system\nYou are a Three.js game engine developer refactoring Aetherblade. Reply in Portuguese with TypeScript code.<|im_end|>\n"
+        "<|im_start|>user\nAqui está o arquivo atual de combate:\n```ts\n"
+        "export class CombatSystem {\n"
+        "  private comboCount = 0;\n"
+        "  private stamina = 100;\n"
+        "  private invulnerableTimer = 0;\n"
+        "  update(dt: number) {\n"
+        "    if (this.invulnerableTimer > 0) this.invulnerableTimer = Math.max(0, this.invulnerableTimer - dt);\n"
+        "    if (this.stamina < 100) this.stamina = Math.min(100, this.stamina + 18 * dt);\n"
+        "  }\n"
+        "  triggerLightAttack() {\n"
+        "    if (this.stamina < 15) return false;\n"
+        "    this.stamina -= 15;\n"
+        "    this.comboCount = (this.comboCount % 3) + 1;\n"
+        "    return true;\n"
+        "  }\n"
+        "}\n```\nRefatore adicionando parry com janela de 180ms, posture break, hitstop e eventos de câmera sem repetir o código antigo desnecessariamente.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n"
+    ),
 }
 
 def read_proc_io(pid):
@@ -143,13 +170,34 @@ def main():
                     data=json.dumps(body).encode(),
                     headers={"Content-Type": "application/json"},
                 )
+                stop_mon = threading.Event()
+                peaks = [0, 0]
+                def _mon():
+                    vp = pathlib.Path("/sys/class/drm/card1/device/mem_info_vram_used")
+                    gp = pathlib.Path("/sys/class/drm/card1/device/mem_info_gtt_used")
+                    while not stop_mon.is_set():
+                        try:
+                            v = int(vp.read_text()); g = int(gp.read_text())
+                            if v > peaks[0]: peaks[0] = v
+                            if g > peaks[1]: peaks[1] = g
+                        except Exception:
+                            pass
+                        stop_mon.wait(0.5)
+                mt = threading.Thread(target=_mon, daemon=True)
+                mt.start()
                 t1 = time.monotonic()
-                with urllib.request.urlopen(req, timeout=900) as r:
-                    res = json.load(r)
+                try:
+                    with urllib.request.urlopen(req, timeout=900) as r:
+                        res = json.load(r)
+                finally:
+                    stop_mon.set()
+                    mt.join(timeout=2.0)
                 dt = time.monotonic() - t1
                 io1 = read_proc_io(proc.pid)
                 vram = int(pathlib.Path("/sys/class/drm/card1/device/mem_info_vram_used").read_text())
                 gtt  = int(pathlib.Path("/sys/class/drm/card1/device/mem_info_gtt_used").read_text())
+                peak_vram = max(vram, peaks[0])
+                peak_gtt  = max(gtt, peaks[1])
                 tm = res.get("timings", {})
                 row = {
                     "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -172,10 +220,12 @@ def main():
                     "read_mib": round((io1["read_bytes"] - io0["read_bytes"]) / 1048576.0, 1),
                     "vram_gib": round(vram / 1073741824.0, 2),
                     "gtt_gib": round(gtt / 1073741824.0, 2),
+                    "peak_vram_gib": round(peak_vram / 1073741824.0, 3),
+                    "peak_gtt_gib": round(peak_gtt / 1073741824.0, 3),
                     "sha256": hashlib.sha256(res.get("content", "").encode()).hexdigest()[:16],
                 }
                 rows.append(row)
-                print(f"  {tname:12s} | PP={row['pp_tps']:6.2f} ({row['pp_n']}t) | TG={row['tg_tps']:5.2f} ({row['tg_n']}t) | read={row['read_mib']:5.1f}MiB | VRAM={row['vram_gib']:.2f}GiB | GTT={row['gtt_gib']:.2f}GiB | sha={row['sha256']}", flush=True)
+                print(f"  {tname:12s} | PP={row['pp_tps']:6.2f} ({row['pp_n']}t) | TG={row['tg_tps']:5.2f} ({row['tg_n']}t) | read={row['read_mib']:5.1f}MiB | VRAM={row['vram_gib']:.2f}(pk {row['peak_vram_gib']:.3f})G | GTT={row['gtt_gib']:.2f}(pk {row['peak_gtt_gib']:.3f})G | sha={row['sha256']}", flush=True)
         finally:
             if proc.poll() is None:
                 proc.terminate()

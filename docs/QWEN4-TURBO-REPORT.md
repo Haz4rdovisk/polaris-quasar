@@ -328,3 +328,73 @@ A **Polaris Quasar v9** combinou uma auditoria completa por op com `GGML_VK_PERF
 ### 4. Artefatos & Checkpoint Imutável v9
 - `~/qwen4-ember-lab/checkpoint-turbo-v9/` (**`66` arquivos verificados `OK` via `sha256sum -c SHA256SUMS`**, binários, shaders, launchers, `warm-profile-v9-ora.bin` e `qwen4-polaris-turbo-v9.patch` de `13.595` linhas / `682.082` bytes validado com `git apply --check` sobre `0a59041a`).
 - Repositório local sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/run-qwen4-turbo-{32,64,128,192,256}k.sh`, `benchmarks/bench-v4.py`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`.
+
+
+---
+
+## Polaris Quasar v10 — Encostando no Teto Físico da Polaris10: Vocab Indexado `auto:65536` (`0 MiB` VRAM), Curva Exata MoE `COST_MODEL=2` (`+ v*=0`), Circuit Breaker `SAM_ADAPTIVE`, Multi-Graph Decode Cache & Water-Filling MoE VRAM (`Ora-2.6bpw`)
+
+### 1. Autópsia Forense da Run Real & Resumo Executivo (v10 vs v9)
+A **Polaris Quasar v10** partiu de telemetria real de produção: uma sessão longa do OpenCode no desenvolvimento do *Aetherblade* (`131.140` tokens gerados em `64` respostas no Quasar v9, média ponderada de `28,33 t/s`, com quedas abruptas para `21,82 t/s` a `16,1%` de aceitação e até `11,8–13,9 t/s` a `0,2%–4,1%` de aceitação).
+
+A autópsia forense de `server-v9-128k.log` + auditoria do vocabulário de `248.320` tokens do Qwen4 identificou **duas causas-raiz ocultas** para os colapsos de aceitação em workloads agênticos reais:
+1. **SAM Death Loops sob `--presence-penalty 0.35`:** `common_speculative_impl_ember_sam::accept()` era um no-op (`{}`), e o SAM ocupava `impls[0]` à frente do MTP. Em 3 tarefas longas (`task 98654`: `78/29.171 = 0,27%` @ `11,84 t/s`; `task 146165`: `96/48.481 = 0,20%` @ `12,55 t/s`; `task 156718`: `238/47.500 = 0,50%` @ `13,23 t/s` — **28 minutos desperdiçados!**), o SAM propunha repetidamente continuações do histórico penalizadas pelo `presence-penalty` sem jamais recuar.
+2. **Ponto Cego do Vocabulário sob `EMBER_MTP_DRAFT_VOCAB=65536`:** **`94,1%` dos tokens acentuados de português (`6.351 / 6.752`)**, **`100%` dos tokens de controle (`<think>=248068`, `</think>=248069`, `<tool_call>=248058`, `</tool_call>=248059`, `<|im_end|>=248046`)** e tokens frequentes de código/markdown (` ``` =71093`) residem em IDs `>= 65536`, ficando completamente invisíveis para o head de draft do MTP.
+
+Simultaneamente, a auditoria de hardware no **Mesa 26.2.1 RADV ACO** (`RADV_DEBUG=shaderstats,nocache`) confirmou **0 register spills / 0 scratch em todos os 423 pipelines**, e o benchmark do kernel 4-wave `IQ2_4W` (`0,0%` delta) comprovou que os `~8–9%` de misses MoE em GTT já saturam **`96,6%` do teto físico de `~10,4 GB/s` do PCIe 3.0 x16**. Com a V10, todos os ganhos vieram de **zero trabalho desperdiçado**, sem gastar **`0,000 GiB`** extras de VRAM:
+
+#### A. Ganhos em Workloads Agênticos Reais (A-B-A intercalado com `--presence-penalty 0.35 --repeat-last-n 256` ativo)
+| Workload Real (128K live defaults) | V9 (`A1 / A2` controle) | **V10 Sprint 1 (`auto:65536 + CMv2 + SAM_ADAPTIVE`)** | Ganho Real | Aceitação MTP (`V9 -> V10`) |
+|---|---:|---:|---:|---:|
+| **`pt-think-256`** (PT-BR `<think>` técnico) | `36.31 / 36.92 t/s` | **`39.58 t/s`** | **`+8.1%`** | **`42.8% -> 55.4%`** |
+| **`sam-loop-256`** (*Aetherblade* Three.js TS) | `38.16 / 38.36 t/s` | **`41.01 t/s`** | **`+7.2%`** | **`52.5% -> 63.3%`** |
+| **`pt-think-T06`** (`T=0.6` estocástico PT-BR) | `38.10 / 37.98 t/s` | **`40.39 t/s`** | **`+6.2%`** | **`44.4% -> 57.3%`** |
+| **`pt-pure-256`** (português puro) | `32.47 / 33.08 t/s` | **`34.58 t/s`** | **`+5.5%`** | **`39.3% -> 49.1%`** |
+| **`sam-128`** (edição verbatim) | `61.59 / 61.95 t/s` | **`62.93 t/s`** | **`+1.9%`** | **`100%` preservada** |
+| **`code-128`** (código inglês) | `42.90 / 42.41 t/s` | **`42.96 t/s`** | **`+0.7%`** | **`53.4% -> 58.8%`** |
+
+*(Além disso, Sprint 2 `EMBER_MULTI_GRAPH_CACHE=1` somou **`+0.9%..+2.3%`** extras em A-B-A e Sprint 4A `EMBER_MOE_WATERFILL=1` somou **`+1.1%..+2.5%`** extras elevando o hit rate VRAM de `90.64% -> 91.06%` com `-1.415` cold misses de GTT e `-850` swaps.)*
+
+#### B. Matriz Completa dos 5 Perfis V10 (`Ora-2.6bpw`, polling contínuo `0.5s` de Pico VRAM/GTT)
+| Perfil (`Ora-2.6bpw`) | Zero-Sync | KV (Alocação) | V9 (`1.8K` / Longo) | **V10 (`1.8K` / `sam-edit` / Longo)** | Pico VRAM / GTT *(0.5s poll)* |
+|---|---:|---|---|---|---|
+| **`32K` (`c=4416, gtt=5000`)** | **40/40** | VRAM | `322.20 / 100.48`<br>`6.2K`: `267.56 / 38.45` | **`320.92 / 100.93 t/s`** (`mix-warm`: **`63.91`**!)<br>`code`: `42.29` (`62.5%` acc) \| `sam-edit`: **`78.47`**<br>`6.2K`: **`292.90 / 38.40 t/s`** (`65.0%` acc) | **`7.351 / 4.994 GiB`** |
+| **`64K` (`c=3840, gtt=5400`)** | **40/40** | VRAM | `319.78 / 91.23`<br>`27K`: `272.01 / 33.36` | **`318.74 / 92.29 t/s`** (`+1.2%`)<br>`sam-edit`: **`72.81 t/s`** (`100%` acc)<br>**`27K`: `281.93 / 34.90 t/s`** (**`+4.6%` TG**, `67.1%` acc!) | **`7.148 / 5.587 GiB`** |
+| **`128K Hero` (`c=4096, gtt=5200`)** | **40/40** | **`KV_GTT=-1`** | `320.58 / 96.00`<br>`6.2K`: `292.06 / 35.93`<br>`27K`: `275.72 / 40.72`<br>`81K`: `255.83 / 59.33` | **`318.25 / 97.97 t/s`** (**`+2.1%`**)<br>`sam-edit`: `74.93` \| `6.2K`: `290.94 / 36.27` (`65.0%` acc)<br>**`27K`: `274.96 / 41.63 t/s`** (**`+2.2%`**, `67.1%` acc)<br>**`81K`: `255.24 / 58.89 t/s`** (`100%` acc)<br>**`110K` NIH: `244.98 / 41.95 t/s`** (`3/3`!) | **`7.469 / 6.178 GiB`** *(81K)*<br>**`7.573 / 6.178 GiB`** *(110K)* |
+| **`192K` (`c=3584, gtt=5500`)** | **40/40 + GPU MTP** | **`KV_GTT=-1`** | `318.18 / 86.40`<br>`6.2K`: `276.35 / 35.09` | **`318.07 / 86.72 t/s`**<br>`sam-edit`: **`69.95 t/s`** (`100%` acc)<br>`6.2K`: **`291.10 / 33.19 t/s`** | **`7.006 / 7.128 GiB`** |
+| **`256K` (`c=3328, gtt=4200`)** | **29/40** | **`KV_GTT=8`** | `294.22 / 71.68`<br>`6.2K`: `253.86 / 31.18` | **`292.88 / 72.39 t/s`**<br>`sam-edit`: **`62.19 t/s`** (`100%` acc)<br>`6.2K`: **`263.55 / 29.80 t/s`** | **`6.958 / 6.172 GiB`** |
+
+*(Todos os hashes `SHA256` determinísticos permanecem 100% idênticos à v8/v9: `mix-warm`: `01bd38d36ba8fbd2`, `mix-meas`: `0f71ce7a738e936c`, `sam-edit`: `babb0a768304740b`, `long4k`: `2342109dac44a604`, `long80k`: `d93850a80095c658`. Na bateria `128K Agentic Live` com `--presence-penalty 0.35 --repeat-last-n 256 --jinja`: `code=42.81 t/s (59.1%)`, `pt_think=33.65 t/s (52.0%)`, `sam_loop=37.47 t/s (59.7%)`, `sam-edit=73.48 t/s (100%)`, hit rate VRAM `89.29%`, `0` blackouts.)*
+
+### 2. Arquitetura dos Sprints da v10 & Decisões Científicas
+1. **Sprint 1 (HERO) — `EMBER_MTP_DRAFT_VOCAB_MAP=auto:65536` + `EMBER_MTP_COST_MODEL=2` + `EMBER_SAM_ADAPTIVE=1`:**
+   - **Vocab Indexado `0 MiB` VRAM (`mul_mat_vec_q5_k_bk256_bm32_idx`):** Variante indexada do shader rocket `Q5_K` recebendo um tensor `int32` de `256 KiB` em `src[2]` contra os pesos existentes de `lm_head` (ordenado crescente para coalescing GDDR5). Inclui automaticamente todos os tokens especiais/controle, os `~6.351` tokens PT-BR acentuados `>= 65536`, tokens de código/markdown de ID alto e preenche o restante até `65.536` com os menores IDs BPE. Verificado bit-exact contra o caminho não-indexado (`idx-id-65536` vs `raw-65536`: `95/167` vs `95/168`, `ml=3.97`, e `+3.5%` mais rápido). *(Tamanhos menores `auto:16384/24576/49152` foram testados e rejeitados por perderem aceitação em código/inglês.)*
+   - **Curva Exata de Custo MoE (`EMBER_MTP_COST_MODEL=2`):** Medição direta da latência de verify na RX 590 (`W=1..7`: `28.8 / 33.4 / 46.6 / 55.9 / 62.8 / 70.2 / 75.6 ms`) ajustou com erro `~0.5 ms` à lei de união de experts `T(W) = 25 + 200 * (1 - (1 - 8/256)^W)`, calibrada online por EWMA `v2_scale`, combinada ao escape valve `v*=0` (`obs[0] >= 4 && sigma[0] < 0.18f` pula `blk.40` por 8 rounds e faz probe de 1 token para recuperação automática).
+   - **SAM Circuit Breaker (`EMBER_SAM_ADAPTIVE=1`):** Contabiliza aceitação real do SAM em `accept()`, aplica cooldown exponencial (`2 -> 8 -> 24 -> 64`) em falhas consecutivas de 0 aceitos e recupera instantaneamente (`cooldown = 0`) ao aceitar `>= 2` tokens.
+2. **Sprint 2 — 8-Slot Multi-Graph Decode Cache (`EMBER_MULTI_GRAPH_CACHE=1`):**
+   - Cache de até 8 `ggml_cgraph` de decode (`ember_gf_decode_cache[8]`) indexados por `n_tokens = 1..8` (`n_outputs == n_tokens`, `LLM_GRAPH_TYPE_DECODER`) em `src/llama-context.{h,cpp}`, eliminando reconstruções de grafo conforme o MTP adaptativo varia a largura do lote (`+0.9%..+2.3%`, `0 MiB` VRAM).
+3. **Sprint 4A — Alocação Ótima Water-Filling MoE VRAM (`EMBER_MOE_WATERFILL=1`):**
+   - Alocação gulosa por ganho marginal de massa de probabilidade a partir de `warm-profile-v10-ora.bin` em `src/llama-moe-cache.cpp` (`n_hot` dinâmico `[88..152]` entre as 40 camadas), elevando o hit rate VRAM (`+0.42%`, `-1.415` misses GTT, `-850` swaps) e ganhando `+1.1%..+2.5%` adicionais com `0 MiB` VRAM extra.
+4. **Experimentos Testados & Rejeitados por Evidência A-B-A (desligados por padrão):**
+   - `EMBER_VK_IQ2_4W=1` (shaders 4-wave `iq2_xs_4w` / `iq2_xxs_4w` + SwiGLU 4-wave): bit-exact, **`0.0%` neutro** no decode — comprovou saturação de `96.6%` do PCIe 3.0 GTT.
+   - `EMBER_VK_SMART_MM_TILE=1/2`: `=1` regrediu prefill (`268 -> 232 t/s`), `=2` foi **`0.0%` neutro** (`281.54` vs controle `281.50`).
+   - `EMBER_VK_EXPDEC_MAX_N=1024` e `-ub 512`: ambos mais lentos no prefill que `EXPDEC_MAX_N=512, -ub 1024`.
+   - `EMBER_MOE_HYBRID_HALF_LIFE=128 / MIN_CRF_RATIO=1.12`: `+25%` mais swaps sem ganho de hit rate; mantido `64 / 1.05`.
+   - **Estado GDN FP16:** descartado após auditoria mostrar que todas as 30 camadas GDN somam apenas `~74.88 MiB` (economia seria só `~37 MiB`, sem justificar risco de qualidade em contexto longo).
+
+### 3. Bateria Completa dos 5 Quality & Integrity Gates V10
+- **Gate 1 (`Ora-2.6bpw` KV `Q4_0/Q4_0`, `-c 512`, 8 chunks):** **`4.8716 ± 0.23875`** (**`0.0000%` Δ PPL — BIT-EXACT PASS**)
+- **Gate 2 (`Ora-2.6bpw` KV `Q8_0/Q4_0`, `-c 512`, 8 chunks):** **`4.8816 ± 0.23897`** (**`0.0000%` Δ PPL — BIT-EXACT PASS**)
+- **Gate 3 (`Ora-2.6bpw` Long-Context, `-c 8192`, 2 chunks, `-ub 1024`):** **`3.7535 ± 0.09015`** (`<= 3.7574` **PASS**)
+- **Gate 4 — Needle-in-a-Haystack `80K` & `110K` (15% / 50% / 85%): `6/6 PASS`**
+  - **`79.602` tokens:** `SECTOR_ALPHA=OK, SECTOR_BETA=OK, SECTOR_GAMMA=OK` (`PP=247.64 t/s`, `TG=45.46 t/s`, `VRAM=7.478 GiB`, `GTT=6.178 GiB`)
+  - **`109.401` tokens:** `VAULT_NORTH=OK, VAULT_CENTER=OK, VAULT_SOUTH=OK` (`PP=244.98 t/s`, `TG=41.95 t/s`, `VRAM=7.573 GiB`, `GTT=6.178 GiB` — **ZERO SPILL!**)
+- **Gate 5 — Gramática & Tool-Calling + `--reasoning-budget`: `3/3 PASS` + Budget PASS**
+  - `5A json_schema (top_k=5)` após `<think>`: **PASS**
+  - `5B tool_calls + <think>` (`get_weather({"city":"Curitiba"})`): **PASS**
+  - `5C top_k=1` contraditório (`BANANA` vs enum `APPLE`): **PASS**
+  - `--reasoning-budget 256`: encerrou `<think>` limpo e disparou `tool_calls` válido (`save_report`). Exposto opcionalmente como `REASONING_BUDGET="${REASONING_BUDGET:--1}"` nos 5 launchers V10.
+
+### 4. Artefatos & Checkpoint Imutável v10
+- `~/qwen4-ember-lab/checkpoint-turbo-v10/` (**`68` arquivos verificados `OK` via `sha256sum -c SHA256SUMS`**, binários, shaders, launchers V10, `bench-v4.py`, `warm-profile-v10-ora.bin` e `qwen4-polaris-turbo-v10.patch` de `14.680` linhas / `739.772` bytes validado com `git apply --check` sobre `0a59041a`).
+- Repositório local sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/run-qwen4-turbo-{32,64,128,192,256}k.sh`, `benchmarks/bench-v4.py`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`.

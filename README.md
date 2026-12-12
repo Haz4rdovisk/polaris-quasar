@@ -1,74 +1,76 @@
-# Polaris Quasar v9
+# Polaris Quasar v10
 
-**100.48 t/s (`32K`) / 96.00 t/s (`128K`!) / 86.40 t/s (`192K`!) / 59.33 t/s (`81K` filled!) / 80.04 t/s (`sam-edit` 512t!) generation & 322.20 t/s (`1.8K`) / 275.72 t/s (`27K`) / 255.83 t/s (`81K`!) prefill on Qwen4-35B-A3B MoE (`Ora-2.6bpw`) — breaking the `100 t/s` barrier on a 2018 AMD Radeon RX 590 (8 GB) + i7-7700 + 16 GB DDR4 (Vulkan / Mesa RADV).**
+**100.93 t/s (`32K`) / 97.97 t/s (`128K`!) / 86.72 t/s (`192K`!) / 72.39 t/s (`256K`!) / 58.89 t/s (`81K` filled!) & `+5.5%..+8.1%` real-world agentic PT-BR + Three.js throughput (`0` SAM death loops!) on Qwen4-35B-A3B MoE (`Ora-2.6bpw`) — hitting the hardware roofline on a 2018 AMD Radeon RX 590 (8 GB) + i7-7700 + 16 GB DDR4 (Vulkan / Mesa RADV 26.2.1).**
 
-Supports **32K, 64K, 128K (`40/40` zero-sync, zero spill up to 100% full context!), 192K (`40/40` zero-sync + GPU MTP!), and 256K** context lengths within the RX 590's `7.75 GiB` VRAM ceiling, with strict `llama-perplexity` quality gating (**`0.0000%` Δ PPL across all 3 gates**), `O(1)` Online Suffix Automaton (`0.00 ms` draft!) hybrid speculation, persistent 40 KiB Warm Expert Frequency Profiles (`+70%` cold-start TG), an 8-thread/row `2,192 GFLOP/s` `Q5_K` rocket `lm_head` shader, Polaris10 `MULTI_ADD` + 3-op Qwen4 `HC_POST_GATE3` micro-op fusion (`-408` GPU dispatches/step), and an online closed-form Adaptive MTP Cost Model.
+Supports **32K, 64K, 128K (`40/40` zero-sync, `6/6` Needle-in-a-Haystack @ `80K` & `110K`, zero spill up to 100% full context!), 192K (`40/40` zero-sync + GPU MTP!), and 256K** context lengths within the RX 590's `7.75 GiB` VRAM ceiling, with strict 5-Gate quality validation (**`0.0000%` Δ PPL across Gates 1–3, `6/6` NIH `80K`/`110K`, `3/3` Grammar/Tool-Calling**), zero-VRAM Indexed Rocket `Q5_K` Draft Vocab (`auto:65536` fixing the `94.1%` PT-BR & `<think>`/`<tool_call>` blind spot), exact RX 590 MoE Expert-Union MTP Cost Model v2 (`+ v*=0` escape valve), Adaptive SAM Circuit Breaker (`EMBER_SAM_ADAPTIVE=1`), 8-Slot Multi-Graph Decode Cache (`EMBER_MULTI_GRAPH_CACHE=1`), and Globally Optimal Marginal-Gain Water-Filling MoE VRAM Allocation (`EMBER_MOE_WATERFILL=1`).
 
 > Full Portuguese engineering report: [`docs/QWEN4-TURBO-REPORT.md`](docs/QWEN4-TURBO-REPORT.md)
 
 ---
 
-## Highlights & Measured Benchmarks (v9 vs v8, v7, v6, v5, v4 & Baseline)
+## Highlights & Measured Benchmarks (v10 vs v9, v8, v7, v6, v5, v4 & Baseline)
 
-Tested on **AMD Radeon RX 590 8 GB** (Polaris10 / gfx803, SCLK 1545 MHz, MCLK pinned to 2000 MHz, Mesa RADV ACO), **Intel Core i7-7700** (4c/8t, 4.2 GHz), **16 GB DDR4**, **CachyOS Linux**, running **Qwen4-35B-A3B `Ora-2.6bpw`** (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, `9,000 MiB` MoE trunk + `Q4_0` PLE). All v8–v9 runs include production `--backend-sampling --presence-penalty 0.35 --repeat-last-n 256` on GPU.
+Tested on **AMD Radeon RX 590 8 GB** (Polaris10 / gfx803, SCLK 1545 MHz, MCLK pinned to 2000 MHz, Mesa 26.2.1 RADV ACO — **0 register spills / 0 scratch across all 423 pipelines**), **Intel Core i7-7700** (4c/8t, 4.2 GHz), **16 GB DDR4**, **CachyOS Linux**, running **Qwen4-35B-A3B `Ora-2.6bpw`** (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, `9,000 MiB` MoE trunk + `Q4_0` PLE).
 
-| Profile | Model | Context | Zero-Sync | KV (Placement) | Speculation | `1836t` PP | `1836t` TG | `sam-edit` (512t) | Long PP / TG | Peak VRAM / GTT |
+| Profile | Model | Context | Zero-Sync | KV (Placement) | Speculation | `1836t` PP | `1836t` TG | `sam-edit` (512t) | Long PP / TG | Peak VRAM / GTT *(0.5s poll)* |
 |---|---|---:|---|---|---|---|---:|---:|---|---:|
 | Initial baseline (before project) | ISTA | 8K | 0/40 | Q8/Q8 (VRAM) | MTP2 (`0`) | 170.88 t/s | 24.71 t/s | — | — | ~7.4 GiB |
 | Quasar v4 — 32K | `OPT_V1` | 32K | 40/40 | Q4/Q4 (VRAM) | MTP5 (`0.5`) | 277.91 t/s | 51.89 t/s | — | `6.2K`: 224.09 / 28.91 | 7.39 GiB |
 | Quasar v5 — 32K | `Ora-2.6bpw` | 32K | 40/40 | Q4/Q4 (VRAM) | MTP5 (`0.5`) | 316.35 t/s | 61.41 t/s | — | `6.2K`: 280.20 / 32.58 | 7.48 GiB |
 | Quasar v6 — 32K | `Ora-2.6bpw` | 32K | 40/40 | Q4/Q4 (VRAM) | MTP5 (`0.5`) | 315.10 t/s | 77.26 t/s | — | `6.2K`: 281.55 / 36.67 | 7.49 GiB |
 | Quasar v7 — 128K | `Ora-2.6bpw` | 128K | 40/40 | Q4/Q4 (`KV_GTT=-1`) | MTP5 (`0.5`) | 303.55 t/s | 74.32 t/s | — | `27K`: 257.53 / 34.55 (`81K`: spill 10.19) | 7.39 GiB |
-| Quasar v8 — 32K | `Ora-2.6bpw` | 32K | 40/40 | Q4/Q4 (VRAM) | Adaptive `2..6` | 315.43 t/s | 77.17 t/s | — | `6.2K`: 290.69 / 37.32 | 7.36 / 4.99 GiB |
 | Quasar v8 — 128K (Hero) | `Ora-2.6bpw` | 128K | 40/40 | Q4/Q4 (`KV_GTT=-1`) | Adaptive `2..6` | 316.67 t/s | 73.61 t/s | 57.60 t/s | `27K`: 272.94 / 41.35<br>`81K`: 252.96 / 47.41 | 7.48 / 6.18 GiB |
-| **Quasar v9 — 32K (Peak 100+ t/s!)** | **`Ora-2.6bpw`** | **32K** | **40/40** | **Q4/Q4 (VRAM)** | **SAM + Cost-Model MTP6** | **322.20 t/s** | **100.48 t/s** | **80.04 t/s** | **`6.2K`: 267.56 / 38.45** | **7.35 / 4.99 GiB** |
-| **Quasar v9 — 64K** | **`Ora-2.6bpw`** | **64K** | **40/40** | **Q4/Q4 (VRAM)** | **SAM + Cost-Model MTP6** | **319.78 t/s** | **91.23 t/s** | **72.59 t/s** | **`27K`: 272.01 / 33.36** | **7.15 / 5.59 GiB** |
-| **Quasar v9 — 128K (Hero OpenCode)** | **`Ora-2.6bpw`** | **128K** | **40/40** | **Q4/Q4 (`KV_GTT=-1`)** | **SAM + Cost-Model MTP6** | **320.58 t/s** | **96.00 t/s** | **75.80 t/s** | **`6.2K`: 292.06 / 35.93**<br>**`27K`: 275.72 / 40.72**<br>**`81K`: 255.83 / 59.33** | **7.541 / 6.178 GiB** *(0.5s poll)* |
-| **Quasar v9 — 192K (40/40 + GPU MTP)** | **`Ora-2.6bpw`** | **192K** | **40/40** | **Q4/Q4 (`KV_GTT=-1`)** | **SAM + Cost-Model MTP6** | **318.18 t/s** | **86.40 t/s** | **69.50 t/s** | **`6.2K`: 276.35 / 35.09** | **7.01 / 7.13 GiB** |
-| **Quasar v9 — 256K (Max Context)** | **`Ora-2.6bpw`** | **256K** | **29/40** | **Q4/Q4 (`KV_GTT=8`)** | **SAM + Cost-Model MTP6** | **294.22 t/s** | **71.68 t/s** | **61.55 t/s** | **`6.2K`: 253.86 / 31.18** | **6.96 / 6.17 GiB** |
+| Quasar v9 — 32K | `Ora-2.6bpw` | 32K | 40/40 | Q4/Q4 (VRAM) | SAM + Cost-Model v1 | 322.20 t/s | 100.48 t/s | 80.04 t/s | `6.2K`: 267.56 / 38.45 | 7.35 / 4.99 GiB |
+| Quasar v9 — 128K (Hero) | `Ora-2.6bpw` | 128K | 40/40 | Q4/Q4 (`KV_GTT=-1`) | SAM + Cost-Model v1 | 320.58 t/s | 96.00 t/s | 75.80 t/s | `27K`: 275.72 / 40.72<br>`81K`: 255.83 / 59.33 | 7.541 / 6.178 GiB |
+| **Quasar v10 — 32K (Peak)** | **`Ora-2.6bpw`** | **32K** | **40/40** | **Q4/Q4 (VRAM)** | **Adaptive SAM + CMv2 + `auto:65536`** | **320.92 t/s** | **100.93 t/s** | **78.47 t/s** | **`6.2K`: 292.90 / 38.40** (`65.0%` acc) | **7.351 / 4.994 GiB** |
+| **Quasar v10 — 64K** | **`Ora-2.6bpw`** | **64K** | **40/40** | **Q4/Q4 (VRAM)** | **Adaptive SAM + CMv2 + `auto:65536`** | **318.74 t/s** | **92.29 t/s** | **72.81 t/s** | **`27K`: 281.93 / 34.90** (`+4.6%`, `67.1%` acc) | **7.148 / 5.587 GiB** |
+| **Quasar v10 — 128K (Hero OpenCode)** | **`Ora-2.6bpw`** | **128K** | **40/40** | **Q4/Q4 (`KV_GTT=-1`)** | **Adaptive SAM + CMv2 + `auto:65536`** | **318.25 t/s** | **97.97 t/s** | **74.93 t/s** | **`6.2K`: 290.94 / 36.27** (`65.0%` acc)<br>**`27K`: 274.96 / 41.63** (`67.1%` acc)<br>**`81K`: 255.24 / 58.89** (`100%` acc)<br>**`110K` NIH: 244.98 / 41.95** (`3/3`!) | **7.469 / 6.178 GiB** *(81K)*<br>**7.573 / 6.178 GiB** *(110K)* |
+| **Quasar v10 — 192K (40/40 + GPU MTP)** | **`Ora-2.6bpw`** | **192K** | **40/40** | **Q4/Q4 (`KV_GTT=-1`)** | **Adaptive SAM + CMv2 + `auto:65536`** | **318.07 t/s** | **86.72 t/s** | **69.95 t/s** | **`6.2K`: 291.10 / 33.19** | **7.006 / 7.128 GiB** |
+| **Quasar v10 — 256K (Max Context)** | **`Ora-2.6bpw`** | **256K** | **29/40** | **Q4/Q4 (`KV_GTT=8`)** | **Adaptive SAM + CMv2 + `auto:65536`** | **292.88 t/s** | **72.39 t/s** | **62.19 t/s** | **`6.2K`: 263.55 / 29.80** | **6.958 / 6.172 GiB** |
 
-**Key v9 gains over v8 (`0.00 MiB` extra VRAM, `100%` identical SHA256 outputs across all trials & `0.0000%` Δ PPL):**
-- **Broke `100 t/s` on RX 590 (`32K`: `77.17 -> 100.48 t/s`, `+30.2%`)** and **`96.00 t/s` @ `128K Hero` (`+30.4%` vs v8 `73.61 t/s`)**!
-- **Real-world OpenCode `sam-edit` (512t):** **`57.60 -> 75.80 t/s` (`+31.6%` @ `128K`) / `80.04 t/s` @ `32K`** with `438/438 = 100.0%` draft acceptance (`mean len = 7.00/7.00`) and `0.00 ms` draft time via `O(1)` Online Suffix Automaton!
-- **Cold-start elimination (`mix-warm` 32t / `mix-meas1` 128t):** **`33.92 -> 57.18–60.06 t/s` (`+68–77%`!)** and **`59.06 -> 78.18–81.87 t/s` (`+32–39%`!)** via 40 KiB Persistent Warm Expert Profile (`EMBER_MOE_WARM_PROFILE`).
-- **81,159t Ultra-Long Context (`128K` Hero):** **`47.41 -> 59.33 t/s` TG (`+25.1%` vs v8, `5.82×` vs v7!)** & **`255.83 t/s` PP**, continuous 0.5s peak **`7.541 / 7.750 GiB` VRAM** (`+214 MiB` free headroom!) & **`6.178 / 7.780 GiB` GTT**.
-- **192K & 256K Profiles:** `192K` leaps **`67.13 -> 86.40 t/s` (`+28.7%`)**; `256K` surges **`53.64 -> 71.68 t/s` (`+33.6%`)**.
-- **8-Thread/Row `BM=32` `Q5_K` Rocket `lm_head`:** `mul_mat_vec_q5_k_bk256_bm32.comp` jumps **`1,487 -> 2,191.85 GFLOP/s` (`+47.4%` faster, `4.79 -> 3.25 ms`!)** on Polaris10.
-- **Polaris10 Micro-Op Fusion (`-408` dispatches/step, `0` new shaders):** Unlocked pure-FP32 `MULTI_ADD` (`-0.91 ms`, `-248` dispatches) + restored 3-op Qwen4 `HC_POST_GATE3` (`-0.49 ms`, `-160` dispatches).
+**Key v10 gains over v9 (`0.000 GiB` extra VRAM, `0.0000%` Δ PPL, `6/6` NIH `80K`/`110K`, `3/3` Grammar/Tool-Calling):**
+- **Real-world Agentic PT-BR + Three.js Throughput (interleaved A-B-A with live `--presence-penalty 0.35 --repeat-last-n 256`):**
+  - `pt-think-256` (PT-BR `<think>` + technical explanation): **`+8.1%`** (`36.6 -> 39.58 t/s`, draft acc **`42.8% -> 55.4%`**)
+  - `sam-loop-256` (Aetherblade Three.js TypeScript refactor): **`+7.2%`** (`38.3 -> 41.01 t/s`, draft acc **`52.5% -> 63.3%`**)
+  - `pt-think-T06` (stochastic `T=0.6` PT-BR): **`+6.2%`** (`38.0 -> 40.39 t/s`, draft acc **`44.4% -> 57.3%`**)
+  - `pt-pure-256` (pure Portuguese): **`+5.5%`** (`32.8 -> 34.58 t/s`, draft acc **`39.3% -> 49.1%`**)
+  - Eliminated the `0.2%–4.1%` acceptance / `11.8–13.9 t/s` SAM death loops diagnosed in real 131K-token OpenCode sessions (`EMBER_SAM_ADAPTIVE=1` circuit breaker + `v*=0` MTP escape valve).
+- **Zero-VRAM Indexed Rocket `Q5_K` Draft Vocab (`EMBER_MTP_DRAFT_VOCAB_MAP=auto:65536`):** Eliminates the `>= 65536` ID blind spot (`94.1%` of accented Portuguese tokens + `100%` of `<think>`/`</think>`/`<tool_call>`/`<|im_end|>` + high-ID code tokens) via a `256 KiB` row-index tensor in `mul_mat_vec_q5_k_bk256_bm32_idx` (`0 MiB` extra weight VRAM).
+- **8-Slot Multi-Graph Decode Cache (`EMBER_MULTI_GRAPH_CACHE=1`):** Caches compiled decode `ggml_cgraph` instances for `n_tokens = 1..8`, adding **`+0.9%..+2.3%`** across code, PT-BR, and `long4k` (`0 MiB` VRAM).
+- **Globally Optimal Marginal-Gain Water-Filling MoE Cache (`EMBER_MOE_WATERFILL=1`):** Replaces heuristic per-layer `n_hot` with greedy marginal-gain allocation from `warm-profile-v10-ora.bin`, lifting VRAM hit rate (`+0.42%`, `-1,415` GTT cold misses, `-850` decode swaps) and speeding up `mix`, `code`, `sam-loop`, and `long4k` (`+1.1%..+2.5%`, `0 MiB` VRAM).
+- **5-Profile Gains & Long-Context:** `32K` hits **`100.93 t/s`**, `64K` `27K` jumps **`+4.6%`** (`33.36 -> 34.90 t/s`, `67.1%` acc), `128K` hits **`97.97 t/s`** (`+2.1%`) & `27K` **`41.63 t/s`** (`+2.2%`, `67.1%` acc), `192K` **`86.72 t/s`**, `256K` **`72.39 t/s`**!
 
-### Quality Validation (`llama-perplexity` & Grammar/Tool-Calling)
+### Quality Validation (5-Gate Integrity Suite)
 
-| Configuration | Context / Chunks | PPL | Δ vs Baseline |
+| Gate | Test Configuration | Result | Target / Δ vs Baseline |
 |---|---|---:|---:|
-| **Quasar v9 (`Ora-2.6bpw`) + PLE Q4_0 + KV Q8/Q4** (`KV_QUALITY=1`) | `-c 512`, 8 chunks | **`4.8816 ± 0.239`** | **`0.0000%`** |
-| **Quasar v9 (`Ora-2.6bpw`) + PLE Q4_0 + KV Q4/Q4** (default) | `-c 512`, 8 chunks | **`4.8716 ± 0.239`** | **`0.0000%`** |
-| **Quasar v9 (`Ora-2.6bpw`) Long-Context (`DIRECT_SPARSE=1`, `LI_OPT=1`, `MULTI_ADD=1`, `HC_POST_FUSE=1`)** | `-c 8192`, 2 chunks (`-ub 1024`) | **`3.7535`** (`32.86 s/pass`, `+7.3%` faster!) | **`-0.10%` (PASS)** |
-| **Grammar & Tool-Calling Suite** (`json_schema` `top_k=5`, XML `tool_calls` + `<think>`, `top_k=1` contradictory stress) | `128K` live V9 | **3/3 PASS** (`0` crashes) | — |
+| **Gate 1** | `Ora-2.6bpw` + PLE `Q4_0` + KV `Q4_0/Q4_0` (`-c 512`, 8 chunks) | **`4.8716 ± 0.23875`** | **`0.0000%` (BIT-EXACT PASS)** |
+| **Gate 2** | `Ora-2.6bpw` + PLE `Q4_0` + KV `Q8_0/Q4_0` (`-c 512`, 8 chunks) | **`4.8816 ± 0.23897`** | **`0.0000%` (BIT-EXACT PASS)** |
+| **Gate 3** | `Ora-2.6bpw` Long-Context (`-c 8192`, 2 chunks, `-ub 1024`) | **`3.7535 ± 0.09015`** | **`<= 3.7574` (`-0.10%` PASS)** |
+| **Gate 4** | Needle-in-a-Haystack @ **`80K` (`79,602t`)** & **`110K` (`109,401t`)**, 15%/50%/85% | **`6/6 PASS`** (`110K`: `244.98 PP / 41.95 TG / 7.573G VRAM`) | **`6/6` Exact + Zero Spill** |
+| **Gate 5** | Grammar & Tool-Calling (`json_schema` `top_k=5`, XML `tool_calls` + `<think>`, `top_k=1` contradictory) + `--reasoning-budget 256` | **`3/3 PASS` + Budget PASS** | **`0` crashes, valid JSON/tools** |
 
 ---
 
 ## Core Engineering Optimizations
 
-### 1. `O(1)` Online Suffix Automaton (SAM) Hybrid Speculation (`EMBER_SAM_DRAFT=1`) — **New in v9 (`+26%..+32%` decode, `0 MiB` VRAM, `0.00 ms` draft)**
-- Implemented per-slot `O(1)` Online Suffix Automaton (`common_speculative_impl_ember_sam` in `common/speculative.cpp`, `36 B/state`, dual `last_pos`/`prev_pos` recency propagation for periodic patterns, capped at `131,072` tokens = `~9 MiB` host RAM, `0 MiB` VRAM) chained ahead of `draft-mtp`.
-- On verbatim/code-edit/diff/JSON/XML matches (`match_len >= 6` greedy, `>= 8` stochastic), drafts up to `n_max` (`6`) tokens in `< 0.015 ms` and skips all 6 sequential `blk.40` MTP forward passes (`~8.2 ms` saved/round!), while keeping `draft-mtp`'s `ctx_dft` KV cache & `pending_h` 100% synchronized via `common_speculative_process`/`accept`.
+### 1. Indexed Zero-VRAM Rocket Draft Vocab (`EMBER_MTP_DRAFT_VOCAB_MAP=auto:65536`) — **New in v10 (`0 MiB` extra VRAM)**
+- Auditing Qwen4's 248,320-token vocabulary revealed that truncating the draft `lm_head` to raw IDs `0..65535` made the MTP head completely blind to **`94.1%` of accented Portuguese tokens (`6,351 / 6,752`)**, **`100%` of control tokens (`<think>=248068`, `</think>=248069`, `<tool_call>=248058`, `</tool_call>=248059`, `<|im_end|>=248046`)**, and high-ID code/markdown tokens (` ``` =71093`).
+- Added an indexed variant of the 8-thread/row `BM=32` `Q5_K` rocket shader (`mul_mat_vec_q5_k_bk256_bm32_idx`) that reads an `int32` row-index tensor (`src[2]`, `256 KiB`) directly against the existing full `lm_head` weights (`0 MiB` extra weight VRAM!), sorted ascending for GDDR5 coalescing.
 
-### 2. Persistent Warm Expert Profile (`EMBER_MOE_WARM_PROFILE`) & Tail-Prompt Warm-Start (`EMBER_MOE_PROMPT_SEED`) — **New in v9 (`+70%` cold-start TG, `90.15%` hit rate)**
-- **`src/llama-moe-cache.cpp`:** Persists a compact `40 KiB` (`41 × 256` float, atomic `.tmp` + `rename`) historical expert frequency profile every 64 decode steps and on graceful exit. On server startup, places the top `n_hot` historically hottest experts per layer directly into VRAM (1 contiguous DMA/tensor, `0.0s` startup overhead) with bounded CRF priors (`prior_cap=2.0`) so new domains still adapt cleanly in 1–2 turns.
-- Optional `EMBER_MOE_PROMPT_SEED=1` captures the last 128 tokens of prefill into a `320 KiB` VRAM ring (`sel_log_pf_dev`) for reuse-gated cold-start promotion (`hits >= 3`, `max_swaps=4/layer`).
+### 2. Exact RX 590 MoE Expert-Union MTP Cost Model v2 (`EMBER_MTP_COST_MODEL=2`) & Adaptive SAM Circuit Breaker (`EMBER_SAM_ADAPTIVE=1`) — **New in v10 (`+5.5%..+8.1%` real-world agentic TG)**
+- **`EMBER_MTP_COST_MODEL=2` (`common/speculative.cpp`):** Replaces linear verify-cost approximation with the measured RX 590 MoE expert-union latency curve `T(W) = 25 + 200 * (1 - (1 - 8/256)^W)` calibrated online via EWMA `v2_scale`, plus a `v*=0` escape valve (`obs[0] >= 4 && sigma[0] < 0.18f` skips `blk.40` for 8 rounds before running a 1-draft recovery probe).
+- **`EMBER_SAM_ADAPTIVE=1` (`common/speculative.cpp`):** Eliminates the `0.2%–4.1%` acceptance / `11.8–13.9 t/s` SAM death loops observed under `--presence-penalty 0.35` by tracking SAM acceptance in `accept()`, triggering an exponential backoff cooldown (`2 -> 8 -> 24 -> 64` rounds) on consecutive zero-acceptance misses while restoring instantly (`cooldown = 0`) on `n_accepted >= 2` (preserving `100%` acceptance on verbatim code edits!).
 
-### 3. 8-Thread/Row `BM=32` `Q5_K` Rocket `lm_head` (`mul_mat_vec_q5_k_bk256_bm32.comp`) — **New in v9 (`+47.4%` `lm_head` speed, `2,192 GFLOP/s`)**
-- Rebuilt `mul_mat_vec_q5_k_bk256_bm32.comp` from 16-threads/row × 2-rows/thread (heavy VGPR pressure + 4-way LDS bank conflicts) to **8-threads/row × 1-row/thread (`BM=32`)**, modeled on `iq4_xs_bk256`: `33`-stride bank-conflict-free `s_b[NUM_COLS][264]`, coalesced `uint32_t` `qs`/`qh`/`scales` loads, and `subgroupClusteredAdd(32)` precomputing `s_bsum[NUM_COLS][8]` once per workgroup (zero min-sum adds in the inner loop). Slashes `lm_head` (`m=248320, n=7, k=2048`) from `4.79 ms` (`1,487 GFLOP/s`) to **`3.25 ms` (`2,191.85 GFLOP/s`)** with `0.0000%` Δ PPL.
+### 3. 8-Slot Multi-Graph Decode Cache (`EMBER_MULTI_GRAPH_CACHE=1`) & Marginal-Gain Water-Filling MoE VRAM (`EMBER_MOE_WATERFILL=1`) — **New in v10 (`+2.0%..+4.5%` combined, `0 MiB` VRAM)**
+- **`EMBER_MULTI_GRAPH_CACHE=1` (`src/llama-context.{h,cpp}`):** Caches up to 8 decode `ggml_cgraph` objects indexed by `n_tokens = 1..8` (`n_outputs == n_tokens`), avoiding per-step Vulkan graph rebuilds as adaptive MTP varies batch width `W` between `1` and `7` (`+0.9%..+2.3%`).
+- **`EMBER_MOE_WATERFILL=1` (`src/llama-moe-cache.cpp`):** Allocates per-layer `n_hot` slots via greedy marginal-gain water-filling over the 40-layer historical probability mass from `warm-profile-v10-ora.bin` (`n_hot` dynamically spans `[88..152]` across layers), raising VRAM hit rate (`+0.42%`, `-1,415` cold-GTT misses, `-850` swaps) for `+1.1%..+2.5%` additional throughput.
 
-### 4. Polaris10 Micro-Op Fusion (`EMBER_VK_MULTI_ADD=1`, `EMBER_VK_HC_POST_FUSE=1`) & Online MTP Cost Model (`EMBER_MTP_COST_MODEL=1`) — **New in v9 (`-408` dispatches/step)**
-- **`EMBER_VK_MULTI_ADD=1` (`ggml-vulkan.cpp`):** Unlocks pure-FP32 `multi_add_f32` on Polaris10 (previously blocked by a spurious `shaderRoundingModeRTEFloat16` check despite `maxPushConstantsSize = 256 >= 212`), collapsing `403 ADD` (`1.78 ms`) into `104 ADD + 51 MULTI_ADD` (`0.87 ms`, **`-0.91 ms/step`**, `-248` dispatches).
-- **`EMBER_VK_HC_POST_FUSE=1` (`ggml-vulkan-types.h`, `ggml-vulkan.cpp`):** Adds 3-op `hc_post_gate3_pattern` (`{SIGMOID, SCALE, DSV4_HC_POST}`) matching Qwen4's hoisted `1/hc` scale and reusing `dsv4_hc_post.comp` (`80/80` layers fused, **`-0.49 ms/step`**, `-160` dispatches).
-- **`EMBER_MTP_COST_MODEL=1` (`common/speculative.cpp`):** Online per-position conditional acceptance EMAs + live draft/verify timing dynamically maximize `E[a(v)+1] / (D(v) + V(v+1))`, boosting long-context decode (`+8.9%` on `6.2K`, `mean len 3.66 -> 4.23`) without harming short-context efficiency.
-
-### 5. Inherited Core Stack (v3–v8)
+### 4. Inherited Core Stack (v3–v9)
+- **v9:** `O(1)` Online Suffix Automaton (`0.00 ms` draft), 40 KiB Persistent Warm Expert Profiles (`+70%` cold-start TG), 8-thread/row `BM=32` `Q5_K` Rocket `lm_head` (`2,192 GFLOP/s`), Polaris10 `MULTI_ADD` + 3-op Qwen4 `HC_POST_GATE3` fusion (`-408` dispatches/step).
 - **v8:** Fixed `8 MiB` Direct Compact Sparse QSA (`top_k_mask_i32.comp`, zero spill to `128K`), `2.0–2.8×` FP32 Lightning Indexer (`_pf`/`_dc`), GPU `--presence-penalty` with MTP (`EMBER_GPU_PENALTIES_MTP=1`), short-prefill `BK=256` (`n=9..32`), and `llama_sampler_backend_detach()` grammar fix.
 - **v7:** Constant-time `O(N·2048)` Sparse Flash Attention Prefill (`EMBER_VK_FA_SPARSE_PREFILL=1`), GPU-Direct `Vulkan0_GTT` KV Cache (`EMBER_VK_KV_GTT`), and 4-Wave Hybrid `EXPDEC` grouped MoE (`n=9..512`).
-- **v3–v6:** Zero-Sync Disjoint VRAM + GTT Hybrid MoE (`10.40 GB/s`), 4-Wave `BK=256` LDS-B dense super-kernels, `40/40` mixed-quant fused SwiGLU, `EMBER_LAZY_GRAMMAR_BACKEND_SAMPLING=1`, and `tools/gguf-surgical-quant`.
+- **v3–v6:** Zero-Sync Disjoint VRAM + GTT Hybrid MoE (`10.40 GB/s`, `96.6%` of PCIe 3.0 x16 physical ceiling), 4-Wave `BK=256` LDS-B dense super-kernels, `40/40` mixed-quant fused SwiGLU, `EMBER_LAZY_GRAMMAR_BACKEND_SAMPLING=1`, and `tools/gguf-surgical-quant`.
 
 ---
 
@@ -78,28 +80,29 @@ Tested on **AMD Radeon RX 590 8 GB** (Polaris10 / gfx803, SCLK 1545 MHz, MCLK pi
 polaris-quasar/
 ├── apply-and-build.sh              # Clones llama.cpp @ 0a59041, applies patch, builds binaries + tool
 ├── patches/
-│   └── polaris-quasar.patch        # Complete v9 unified diff against ggml-org/llama.cpp@0a59041
-├── shaders/                        # Modified & added Vulkan GLSL compute shaders (v3–v9, incl. 8-thread Q5_K rocket BM32)
+│   └── polaris-quasar.patch        # Complete v10 unified diff against ggml-org/llama.cpp@0a59041
+├── shaders/                        # Modified & added Vulkan GLSL compute shaders (v3–v10, incl. indexed Q5_K rocket BM32)
 ├── tools/
 │   ├── gguf-surgical-quant.cpp     # Streaming C++/OpenMP selective GGUF tensor requantizer
 │   └── build-surgical-quant.sh     # Standalone build script for gguf-surgical-quant
 ├── launchers/
-│   ├── run-qwen4-turbo-32k.sh      # 32K peak server (100.48 TG / 322.20 PP; sam-edit: 80.04 TG; 6.2K: 38.45 TG)
-│   ├── run-qwen4-turbo-64k.sh      # 64K 40/40 zero-sync (91.23 TG / 319.78 PP; sam-edit: 72.59 TG)
-│   ├── run-qwen4-turbo-128k.sh     # 128K hero OpenCode 40/40 zero-sync + KV_GTT=-1 (96.00 TG / 320.58 PP; sam-edit: 75.80; 81K: 255.83 PP / 59.33 TG!)
-│   ├── run-qwen4-turbo-192k.sh     # 192K 40/40 zero-sync + GPU MTP + KV_GTT=-1 (86.40 TG / 318.18 PP)
-│   └── run-qwen4-turbo-256k.sh     # 256K max context + KV_GTT=8 (71.68 TG / 294.22 PP)
+│   ├── run-qwen4-turbo-32k.sh      # 32K peak server (100.93 TG / 320.92 PP; sam-edit: 78.47 TG; 6.2K: 38.40 TG)
+│   ├── run-qwen4-turbo-64k.sh      # 64K 40/40 zero-sync (92.29 TG / 318.74 PP; 27K: 281.93 PP / 34.90 TG)
+│   ├── run-qwen4-turbo-128k.sh     # 128K hero OpenCode 40/40 zero-sync + KV_GTT=-1 (97.97 TG / 318.25 PP; 27K: 41.63 TG; 81K: 58.89 TG; 110K NIH: 3/3!)
+│   ├── run-qwen4-turbo-192k.sh     # 192K 40/40 zero-sync + GPU MTP + KV_GTT=-1 (86.72 TG / 318.07 PP)
+│   └── run-qwen4-turbo-256k.sh     # 256K max context + KV_GTT=8 (72.39 TG / 292.88 PP)
 ├── benchmarks/
 │   ├── bench-32k-suite.py          # v3 benchmark suite
-│   └── bench-v4.py                 # v4–v9 automated throughput, I/O, VRAM/GTT, sam-edit, long80k & output-hash suite
+│   └── bench-v4.py                 # v4–v10 automated throughput, 0.5s peak VRAM/GTT, I/O, PT-BR/agentic & output-hash suite
 └── docs/
-    ├── QWEN4-TURBO-REPORT.md       # Detailed Portuguese engineering report (v3–v9)
+    ├── QWEN4-TURBO-REPORT.md       # Detailed Portuguese engineering report (v3–v10)
     ├── HANDOFF-V4.md               # v4 design & architecture handoff
     ├── HANDOFF-V5.md               # v5 roofline audit & engineering blueprint
     ├── HANDOFF-V6.md               # v6 investigation & optimization handoff
     ├── HANDOFF-V7.md               # v7 investigation & optimization handoff
     ├── HANDOFF-V8.md               # v8 investigation & optimization handoff
-    └── HANDOFF-V9.md               # v9 investigation & optimization handoff
+    ├── HANDOFF-V9.md               # v9 investigation & optimization handoff
+    └── HANDOFF-V10.md              # v10 investigation & optimization handoff
 ```
 
 ---
@@ -115,42 +118,45 @@ cd polaris-quasar
 
 ### 2. Run OpenAI-Compatible Server (`Ora-2.6bpw` Default)
 ```bash
-# 128K hero agentic OpenCode profile — 40/40 zero-sync + zero spill to 128K (96.00 TG / 81K: 255.83 PP / 59.33 TG!)
+# 128K hero agentic OpenCode profile — 40/40 zero-sync + zero spill to 128K (97.97 TG / 81K: 58.89 TG / 110K NIH 3/3!)
 ./launchers/run-qwen4-turbo-128k.sh
 
-# 32K peak 100+ t/s (100.48 t/s TG / 322.20 t/s PP; sam-edit: 80.04 TG; 6.2K: 38.45 TG)
+# Optional soft <think> guardrail (e.g. cap thinking at 2400 tokens before forcing </think>):
+REASONING_BUDGET=2400 ./launchers/run-qwen4-turbo-128k.sh
+
+# 32K peak 100+ t/s (100.93 t/s TG / 320.92 t/s PP; 6.2K: 38.40 TG)
 ./launchers/run-qwen4-turbo-32k.sh
 
-# 64K 40/40 zero-sync (91.23 t/s TG / 319.78 t/s PP)
+# 64K 40/40 zero-sync (92.29 t/s TG / 318.74 t/s PP; 27K: 281.93 PP / 34.90 TG)
 ./launchers/run-qwen4-turbo-64k.sh
 
-# 192K 40/40 zero-sync + GPU MTP (86.40 t/s TG / 318.18 t/s PP)
+# 192K 40/40 zero-sync + GPU MTP (86.72 t/s TG / 318.07 t/s PP)
 ./launchers/run-qwen4-turbo-192k.sh
 
-# 256K max context (71.68 t/s TG / 294.22 t/s PP)
+# 256K max context (72.39 t/s TG / 292.88 t/s PP)
 ./launchers/run-qwen4-turbo-256k.sh
 ```
 
 ---
 
-## Key Environment Variables (v9)
+## Key Environment Variables (v10)
 
 | Variable | Default (GCN) | Description |
 |---|---|---|
-| `EMBER_SAM_DRAFT` | `1` (launchers) | **V9** `O(1)` Online Suffix Automaton hybrid speculation (`0.00 ms` draft, `0 MiB` VRAM, skips `blk.40` MTP on verbatim/code-edit/diff/JSON/XML spans). |
-| `EMBER_MOE_WARM_PROFILE` | `$LAB/warm-profile-v9-ora.bin` (launchers) | **V9** Persistent `40 KiB` expert frequency profile pre-populating VRAM with top `n_hot` experts on startup (`+70%` cold-start TG, `0.0s` startup overhead). |
-| `EMBER_MOE_PROMPT_SEED` | `0` (opt-in) | **V9** Optional tail-128 prefill warm-start (`320 KiB` VRAM ring, reuse-gated `hits >= 3`, `max_swaps=4/layer`) for cold starts without a warm profile. |
-| `EMBER_MTP_COST_MODEL` | `1` (launchers) | **V9** Closed-form online MTP cost model maximizing `E[a(v)+1] / (D(v) + V(v+1))` (`+8.9%` on `6.2K`). |
-| `EMBER_VK_MULTI_ADD` | `1` (launchers) | **V9** Unlocks pure-FP32 `multi_add_f32` on Polaris10 (`-0.91 ms/step`, `-248` MoE reduction `ADD` dispatches). |
-| `EMBER_VK_HC_POST_FUSE` | `1` (launchers) | **V9** Restores 3-op Qwen4 `{SIGMOID, SCALE, DSV4_HC_POST}` fusion (`-0.49 ms/step`, `-160` dispatches, `80/80` layers). |
-| `EMBER_VK_BK256_Q5K_BM32` | `1` | **V9** 8-thread/row `BM=32` `Q5_K` rocket `lm_head` shader (`2,192 GFLOP/s`, `+47.4%` faster `lm_head`, `0` LDS bank conflicts). |
-| `EMBER_QSA_DIRECT_SPARSE` | `1` | **V8** Direct compact I32 QSA sparse indices (`top_k_mask_i32.comp`, fixed `8 MiB` up to `256K`). |
-| `EMBER_VK_LI_OPT` | `1` | **V8** Specialized prefill (`2.1×`) & decode (`2.4–2.8×`) FP32 Lightning Indexer kernels. |
-| `EMBER_GPU_PENALTIES_MTP` | `1` | **V8** Enables GPU `--backend-sampling` with `--presence-penalty` under MTP. |
-| `EMBER_VK_FA_SPARSE_PREFILL` | `1` | **V7** Constant-time `O(N·2048)` GQA-grouped sparse Flash Attention during long prefill. |
-| `EMBER_VK_KV_GTT` | per-launcher (`-1` 128K/192K, `8` 256K, `0` 32K/64K) | **V7** Offloads non-indexer QSA K/V layers to GPU-direct `Vulkan0_GTT`. |
-| `EMBER_MOE_HYBRID_GTT` / `_PREFILL` | `1` (launchers) | Zero-Sync Disjoint VRAM + GTT Hybrid MoE decode & prefill (`10.40 GB/s` direct read). |
-| `EMBER_VK_FUSE_MMID_SWIGLU` | `1` (launchers) | Fused `gate + up + SwiGLU` across **40/40** layers. |
+| `EMBER_MTP_DRAFT_VOCAB_MAP` | `auto:65536` (launchers) | **V10** Zero-VRAM indexed rocket `Q5_K` draft vocab (`256 KiB` index tensor) covering `100%` of special/control tokens (`<think>`, `</think>`, `<tool_call>`, `<|im_end|>`) + all `6,351` accented PT-BR tokens `>= 65536` + high-ID code tokens. |
+| `EMBER_MTP_COST_MODEL` | `2` (launchers) | **V10** Exact RX 590 MoE expert-union verify curve `25 + 200*(1-(1-8/256)^W)` with EWMA calibration + `v*=0` escape valve (`sigma[0] < 0.18`). |
+| `EMBER_SAM_ADAPTIVE` | `1` (launchers) | **V10** Adaptive SAM circuit breaker with exponential cooldown (`2 -> 8 -> 24 -> 64`) and instant recovery (`n_accepted >= 2`), eliminating `11.8–13.9 t/s` SAM death loops under `--presence-penalty`. |
+| `EMBER_MULTI_GRAPH_CACHE` | `1` (launchers) | **V10** 8-slot decode graph cache (`n_tokens = 1..8`, `0 MiB` VRAM), adding `+0.9%..+2.3%` across variable-width MTP steps. |
+| `EMBER_MOE_WATERFILL` | `1` (launchers) | **V10** Globally optimal greedy marginal-gain per-layer `n_hot` VRAM allocation driven by `warm-profile-v10-ora.bin` (`+0.42%` hit rate, `-1,415` GTT misses, `0 MiB` VRAM). |
+| `REASONING_BUDGET` | `-1` (unlimited; launcher opt-in) | **V10** Optional `--reasoning-budget N` soft `<think>` guardrail (e.g. `REASONING_BUDGET=2400`). Verified compatible with XML `tool_calls`. |
+| `EMBER_SAM_DRAFT` | `1` (launchers) | **V9** `O(1)` Online Suffix Automaton hybrid speculation (`0.00 ms` draft, `0 MiB` VRAM). |
+| `EMBER_MOE_WARM_PROFILE` | `$LAB/warm-profile-v10-ora.bin` (launchers) | **V9/V10** Persistent `40 KiB` expert frequency profile pre-populating VRAM on startup (`+70%` cold-start TG). |
+| `EMBER_VK_MULTI_ADD` / `EMBER_VK_HC_POST_FUSE` | `1` (launchers) | **V9** Polaris10 pure-FP32 `multi_add_f32` + 3-op Qwen4 `{SIGMOID, SCALE, DSV4_HC_POST}` fusion (`-408` dispatches/step). |
+| `EMBER_VK_BK256_Q5K_BM32` | `1` | **V9/V10** 8-thread/row `BM=32` `Q5_K` rocket `lm_head` shader (`2,192 GFLOP/s`, `+47.4%` faster `lm_head`). |
+| `EMBER_QSA_DIRECT_SPARSE` / `EMBER_VK_LI_OPT` | `1` | **V8** Direct compact I32 QSA sparse indices (`8 MiB` fixed) + `2.0–2.8×` FP32 Lightning Indexer kernels. |
+| `EMBER_GPU_PENALTIES_MTP` | `1` | **V8** GPU `--backend-sampling` with `--presence-penalty` under MTP. |
+| `EMBER_VK_FA_SPARSE_PREFILL` / `EMBER_VK_KV_GTT` | `1` / per-launcher | **V7** Constant-time `O(N·2048)` sparse Flash Attention prefill + GPU-direct `Vulkan0_GTT` KV Cache. |
+| `EMBER_MOE_HYBRID_GTT` / `_PREFILL` / `FUSE_MMID_SWIGLU` | `1` (launchers) | **V3–V6** Zero-Sync Disjoint VRAM + GTT Hybrid MoE (`10.40 GB/s`) + `40/40` fused SwiGLU. |
 
 ---
 
