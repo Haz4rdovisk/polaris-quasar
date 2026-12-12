@@ -458,6 +458,20 @@ A v11 ataca simultaneamente as duas maiores fronteiras remanescentes sobre o tet
 - **`qwen4-dflash2-q6_k.gguf` / `L0xRE-Qwen4-35B-A3B-Low-v2.1` (ESCHA W2):** `L0xRE` usa formato proprietário ESCHA (`codebook=mcg`) CUDA-only (`8.995 GiB` corpo + `15.36 GB` PLE `Q5_1`), e seu `dflash2-q6_k` contém tensor customizado `blk.0.attn_conv_base` incompatível com `llama.cpp` upstream.
 - **`Tree-GDN` (PolyStrata 6 KiB LDS):** diferido como pesquisa V12 após `DFlash2=3 + SAM=7` já atingir `75.7%` (`50.09 t/s`) sem aumentar o union de experts no PCIe 3.0.
 
-### 6. Artefatos & Checkpoint Imutável v11
-- `~/qwen4-ember-lab/checkpoint-turbo-v11/` (`SHA256SUMS`, `qwen4-polaris-turbo-v11.patch` validado com `git apply --check` sobre `0a59041a`, 5 launchers V11, `warm-profile-v11-ora.bin`, `bench-v4.py`, `v11_matrix_results.json`).
-- Repositório sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`, com `128K V11` rodando ao vivo em `:8080` (`~/qwen4-ember-lab/server-v11-128k.log`).
+### 6. Telemetria Real de Produção OpenCode (92 Turnos, `156.888` Tokens Gerados, `105K` Contexto) & Upgrade **v11.1**
+- **Sessão Real OpenCode (`128K`, `V11.0` vs `V9`):**
+  - `92` turnos reais (`156.888` tokens gerados, `174.203` tokens de prefill, contexto máximo **`105.065` tokens**).
+  - **Weighted TG real:** **`37.85 t/s`** (vs `34.47 t/s` na v9 — **`+9.8%`**), mediana **`38.30 t/s`**, pico **`51.75 t/s`**, **`77.2%`** dos turnos `>= 35 t/s` (`71/92`, vs `65.2%` na v9).
+  - **Draft Acceptance real:** **`63.9%`** (`95.016 / 148.793`, vs `45.9%` na v9 — **`+18.0 p.p.`**!).
+  - **VRAM ao vivo em `105K`:** apenas **`7.268 / 7.750 GiB`** (`+482 MiB` livres!).
+- **Diagnóstico & Upgrade **v11.1** (reinvestindo os `+482 MiB` livres + `DFlash2 v*=0` escape valve):**
+  1. **Escape Valve `v*=0` no DFlash2 (`EMBER_DFLASH2_ESCAPE=1`, `0 MiB` VRAM):** detecta rajadas curtas de altíssima entropia (`(obs[0] >= 4 && sigma[0] < 0.22f) || consec_zero >= 3`) observadas nos 5 turnos `< 20 t/s` da sessão real e pula `6` rounds do DFlash2 (voltando a decode puro `W=1` em `~30 t/s` antes de um probe de recuperação automático).
+  2. **A/B Empírico dos `+482 MiB` Livres em `81K` (`KV_GTT=5/6` vs `CACHE_MIB=4736`):**
+     - `KV_GTT=5` (`CACHE=4544`, 5 camadas QSA `NVFP4` em GDDR5): `code 53.39`, `sam 80.04`, `long80k 64.15 t/s`, **`pkVRAM = 7.616 GiB`** *(acima da margem `7.60 GiB` em 81K!)*.
+     - `KV_GTT=6` (`CACHE=4608`, 4 camadas QSA `NVFP4` em GDDR5): `code 53.24`, `sam 80.69`, `long80k 64.50 t/s`, **`pkVRAM = 7.607 GiB`**.
+     - **Vencedor Unânime v11.1 (`CACHE_MIB=4736, GTT_MIB=4600, KV_GTT=-1, ESCAPE=1`):** **`code = 55.52 t/s` (+3.1%)**, **`sam = 82.12 t/s` (+3.4%)**, **`long80k = 65.16 t/s` (+2.6%)**, `91.20%–92.80%` hit rate (`-2.000` swaps), e **`pkVRAM = 7.450 GiB` em `81K` / `7.447 GiB` em `110.028` tokens reais (`6/6` NIH PASS, `+303 MiB` livres!)**.
+     - *Explicação arquitetural:* como a QSA esparsa (`top_k=2048`) lê apenas `~11.5 MiB/passo` de KV em GTT, enquanto o MoE executa em todas as 40 camadas, investir a VRAM sobressalente em **mais experts residentes (`4736 MiB`)** supera mover KV para GDDR5 tanto em throughput quanto em margem de segurança VRAM!
+
+### 7. Artefatos & Checkpoint Imutável v11 / v11.1
+- `~/qwen4-ember-lab/checkpoint-turbo-v11/` (`SHA256SUMS`, `qwen4-polaris-turbo-v11.patch` validado com `git apply --check` sobre `0a59041a`, 5 launchers V11.1, `warm-profile-v11-ora.bin`, `bench-v4.py`, `v11_matrix_results.json`, `v11_1_ab.json`).
+- Repositório sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`, com `128K V11.1` (`CACHE=4736`, `ESCAPE=1`, `NVFP4`) rodando ao vivo em `:8080` (`~/qwen4-ember-lab/server-v11-128k.log`).

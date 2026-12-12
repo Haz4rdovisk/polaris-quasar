@@ -1,4 +1,4 @@
-# Polaris Quasar v11 — Quantum Singularity
+# Polaris Quasar v11.1 — Quantum Singularity
 
 > **High-throughput, long-context (`32K–256K`) Vulkan inference stack for Qwen4-35B-A3B MoE on legacy 8 GB AMD Polaris GPUs (`RX 590 / gfx803`) — hitting `55.52 t/s` (`128K` code), `82.12 t/s` (`128K` edit), `83.47 t/s` (`32K` edit), `65.16 t/s` (`81K` filled!), `50.09 t/s` (`T=0.0` weighted) / `47.49–48.04 t/s` (`T=0.6` OpenCode), and `-18.5%` lower 32K KL divergence via native Vulkan `NVFP4` KV cache, with `0` register spills and `7/7` Quality Gates passed.**
 
@@ -127,7 +127,16 @@ Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly 
 | Quasar v4–v6 | `32K` | Zero-Sync Hybrid MoE (`10.40 GB/s`), fused SwiGLU, `BK=256` | `51.89 -> 77.26 t/s` TG / `316 t/s` PP |
 | Quasar v7–v8 | `128K` | Sparse FA Prefill, `Vulkan0_GTT` KV, Direct Compact QSA (`8 MiB`), zero spill | `73.61 t/s` (`81K`: `47.41 t/s`) |
 | Quasar v9–v10 | `32K–256K` | Online SAM, Warm Profiles, Indexed `auto:65536` `Q5_K` rocket, Water-Filling, Adaptive SAM | `100.93 t/s` (`32K`), `44.39 t/s` (`128K` `T=0.6` agentic) |
-| **Quasar v11 (Current)** | **`32K–256K`** | **`Sagittarius-A` DFlash2 (`attn_mix.cur`, `df3/sam7`), Native Vulkan `NVFP4` KV (`-18.5%` 32K KL), `Session/Repo-SAM`** | **`50.09 t/s` (`T=0.0`) / `47.49–48.04 t/s` (`T=0.6` agentic) / `83.47 t/s` (`32K` sam) / `63.49 t/s` (`81K` filled)** |
+| **Quasar v11.1 (Current)** | **`32K–256K`** | **`Sagittarius-A` DFlash2 (`attn_mix.cur`, `df3/sam7`, `v*=0` escape), Native Vulkan `NVFP4` KV (`-18.5%` 32K KL), `4736 MiB` MoE VRAM (`128K`), `Session/Repo-SAM`** | **`55.52 t/s` (`128K` code) / `82.12 t/s` (`128K` sam) / `65.16 t/s` (`81K` filled!) / `50.09` (`T=0.0`) & `47.49–48.04 t/s` (`T=0.6` agentic)** |
+
+### 4. Real-World OpenCode Production Session Telemetry (`128K`, Up to `105K` Context)
+
+| Production Metric (Live OpenCode Agentic Coding) | Quasar v9 (`417 turns`, `555K` tok) | **Quasar v11 (`92 turns`, `157K` tok, up to `105K` ctx)** | Real-World Delta |
+|---|---:|---:|---:|
+| **Weighted TG (sustained)** | `34.47 t/s` | **`37.85 t/s`** (median `38.30`, peak **`51.75 t/s`**) | **`+9.8%` (`+3.38 t/s`)** |
+| **Real Draft Acceptance** | `45.9%` | **`63.9%`** (`95,016 / 148,793`) | **`+18.0 p.p.` (`+39%` rel.)** |
+| **Turns `>= 35 t/s`** | `65.2%` (`272/417`) | **`77.2%` (`71/92`)** | **`+12.0 p.p.`** |
+| **Peak VRAM @ `105K` Context** | `~7.54 GiB` | **`7.268 GiB`** *(v11.1 `4736M`: `7.447 GiB` @ `110K`)* | **Zero Spill (`+303 MiB` headroom)** |
 
 ---
 
@@ -177,7 +186,7 @@ Download the three GGUF artifacts and set paths (or place them at the launcher d
 
 ### 3. Launch OpenAI-Compatible Server
 ```bash
-# 128K Hero (recommended for OpenCode / agentic coding — DFlash2=3, SAM=7, NVFP4 KV, 4544 MiB MoE cache)
+# 128K Hero (recommended for OpenCode / agentic coding — DFlash2=3 + v*=0 escape, SAM=7, NVFP4 KV, 4736 MiB MoE cache)
 ./launchers/run-qwen4-turbo-128k.sh
 
 # 32K Peak Speed (83.47 t/s sam, 4864 MiB MoE cache, NVFP4 in VRAM)
@@ -238,7 +247,7 @@ polaris-quasar/
 ├── launchers/
 │   ├── run-qwen4-turbo-32k.sh      # 32K peak profile (4864 MiB MoE, NVFP4 VRAM, 83.47 t/s sam)
 │   ├── run-qwen4-turbo-64k.sh      # 64K balanced profile (4352 MiB MoE, NVFP4 VRAM, 27K: 35.58 t/s)
-│   ├── run-qwen4-turbo-128k.sh     # 128K Hero OpenCode profile (4544 MiB MoE, NVFP4 GTT, 50.09 t/s / 81K: 63.49 t/s)
+│   ├── run-qwen4-turbo-128k.sh     # 128K Hero OpenCode profile (v11.1: 4736 MiB MoE, NVFP4 GTT, 55.52 code / 82.12 sam / 81K: 65.16 t/s)
 │   ├── run-qwen4-turbo-192k.sh     # 192K extended profile (40/40 zero-sync, 4096 MiB MoE)
 │   └── run-qwen4-turbo-256k.sh     # 256K max-context profile (3840 MiB MoE, KV_GTT=8)
 ├── tools/
