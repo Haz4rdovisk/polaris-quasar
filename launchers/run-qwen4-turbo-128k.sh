@@ -1,31 +1,51 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B Polaris Quasar v10 Launcher (128K) — Ora-2.6bpw default
-# Overrides: MODEL, PLE, HOST, PORT, CTX, THREADS, MTP_DRAFT, MTP_PMIN,
-#   GPU_MTP (default 1), KV_QUALITY=0|1, HYBRID_GTT=1|0, FUSE_SWIGLU=1|0,
-#   KV_GTT (default -1), EXPDEC_MIN_N (default 9), EXPDEC_MAX_N (default 512),
-#   DRAFT_VOCAB_MAP (default auto:65536), MTP_COST_MODEL (default 2),
-#   SAM_DRAFT (default 1), SAM_ADAPTIVE (default 1), MULTI_GRAPH_CACHE (default 1),
-#   MOE_WATERFILL (default 1), REASONING_BUDGET (default -1, e.g. 2400),
-#   CACHE_RAM (default 4096 MiB), UB, CACHE_MIB, GTT_MIB, EXTRA_ARGS
+# Qwen4-35B-A3B Polaris Quasar v11 Launcher (128K) — Quantum Singularity
+# Default: Ora-2.6bpw + Sagittarius-A DFlash2 MXFP4 (n_max=3) + SAM (n_max=7, Session-SAM) + Native Vulkan NVFP4 KV
+# Overrides: MODEL, PLE, DRAFT_MODEL, SPEC_MODE=dflash2|mtp, KV_MODE=nvfp4|q4_0, KV_QUALITY=0|1,
+#   DFLASH2_N_MAX (default 3), SAM_N_MAX (default 7), DFLASH2_SAMPLING=greedy|probabilistic,
+#   DFLASH2_TEMP_SCALE (default 1.00), DFLASH2_COST_MODEL (default 1), DFLASH2_VOCAB_MAP (default 0),
+#   SAM_DRAFT (default 1), SAM_ADAPTIVE (default 1), SESSION_SAM (default 1), REPO_SAM_DIR (default ""),
+#   SPEC_LOSSY_TAU (default 0 = 100% lossless), REASONING_BUDGET (default -1),
+#   HOST, PORT, CTX, THREADS, UB, CACHE_MIB, GTT_MIB, KV_GTT, CACHE_RAM, EXTRA_ARGS
 set -euo pipefail
 
 ROOT="${ROOT:-$HOME/qwen4-ember-lab}"
 BIN_DIR="${BIN_DIR:-$ROOT/llama.cpp/build/bin}"
 MODEL="${MODEL:-/mnt/windows-d/qwen4-ember-models/Ora-2.6bpw/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf}"
 PLE="${PLE:-/mnt/windows-d/qwen4-ember-models/ISTA-IQ3_XXS/ngram/Qwen4-35B-A3B-ngram-Q4_0.gguf}"
-WARM_PROFILE="${WARM_PROFILE:-$ROOT/warm-profile-v10-ora.bin}"
+DRAFT_MODEL="${DRAFT_MODEL:-/mnt/windows-d/qwen4-ember-models/sagittarius-a/Qwen4-35B-A3B-DFlash2-MXFP4.gguf}"
+WARM_PROFILE="${WARM_PROFILE:-$ROOT/warm-profile-v11-ora.bin}"
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8080}"
 CTX="${CTX:-131072}"
 THREADS="${THREADS:-4}"
 UB="${UB:-1024}"
+
+SPEC_MODE="${SPEC_MODE:-dflash2}"
+DFLASH2_N_MAX="${DFLASH2_N_MAX:-3}"
+SAM_N_MAX="${SAM_N_MAX:-7}"
+DFLASH2_UB="${DFLASH2_UB:-64}"
+DFLASH2_SAMPLING="${DFLASH2_SAMPLING:-greedy}"
+DFLASH2_TEMP_SCALE="${DFLASH2_TEMP_SCALE:-1.00}"
+DFLASH2_COST_MODEL="${DFLASH2_COST_MODEL:-1}"
+DFLASH2_VOCAB_MAP="${DFLASH2_VOCAB_MAP:-0}"
+
 MTP_DRAFT="${MTP_DRAFT:-6}"
 MTP_PMIN="${MTP_PMIN:-0.5}"
 ADAPTIVE_MTP="${ADAPTIVE_MTP:-1}"
+MTP_COST_MODEL="${MTP_COST_MODEL:-3}"
+GPU_MTP="${GPU_MTP:-1}"
+
 SAM_DRAFT="${SAM_DRAFT:-1}"
 SAM_ADAPTIVE="${SAM_ADAPTIVE:-1}"
-MTP_COST_MODEL="${MTP_COST_MODEL:-2}"
+SESSION_SAM="${SESSION_SAM:-1}"
+SAM_GRAMMAR_MASK="${SAM_GRAMMAR_MASK:-1}"
+SAM_BURST_N="${SAM_BURST_N:-0}"
+REPO_SAM_DIR="${REPO_SAM_DIR:-}"
+REPO_SAM_MAX_TOK="${REPO_SAM_MAX_TOK:-524288}"
+SPEC_LOSSY_TAU="${SPEC_LOSSY_TAU:-0}"
+
 MULTI_GRAPH_CACHE="${MULTI_GRAPH_CACHE:-1}"
 MOE_WATERFILL="${MOE_WATERFILL:-1}"
 MULTI_ADD="${MULTI_ADD:-1}"
@@ -35,7 +55,7 @@ REPEAT_LAST_N="${REPEAT_LAST_N:-256}"
 REASONING_BUDGET="${REASONING_BUDGET:--1}"
 DIRECT_SPARSE="${DIRECT_SPARSE:-1}"
 LI_OPT="${LI_OPT:-1}"
-GPU_MTP="${GPU_MTP:-1}"
+KV_MODE="${KV_MODE:-nvfp4}"
 KV_QUALITY="${KV_QUALITY:-0}"
 HYBRID_GTT="${HYBRID_GTT:-1}"
 FUSE_SWIGLU="${FUSE_SWIGLU:-1}"
@@ -50,16 +70,31 @@ EXPDEC_MAX_N="${EXPDEC_MAX_N:-512}"
 SPARSE_PREFILL="${SPARSE_PREFILL:-1}"
 CACHE_RAM="${CACHE_RAM:-4096}"
 
+if [[ "$SPEC_MODE" == "dflash2" && ! -r "$DRAFT_MODEL" ]]; then
+    echo "WARN: DFlash2 draft model missing ($DRAFT_MODEL), falling back to SPEC_MODE=mtp" >&2
+    SPEC_MODE="mtp"
+fi
+
 if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-3840}"
-    GTT_MIB="${GTT_MIB:-5400}"
-else
+    CACHE_MIB="${CACHE_MIB:-4288}"
+    GTT_MIB="${GTT_MIB:-4800}"
+elif [[ "$KV_MODE" == "q4_0" ]]; then
     CTK="q4_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-4096}"
-    GTT_MIB="${GTT_MIB:-5200}"
+    CACHE_MIB="${CACHE_MIB:-4544}"
+    GTT_MIB="${GTT_MIB:-4800}"
+else
+    CTK="nvfp4"
+    CTV="nvfp4"
+    CACHE_MIB="${CACHE_MIB:-4544}"
+    GTT_MIB="${GTT_MIB:-4800}"
+fi
+
+if [[ "$SPEC_MODE" == "mtp" && -z "${CACHE_MIB_OVERRIDE:-}" ]]; then
+    # Reserve headroom for blk.40 (~475 MiB vs DFlash2 210 MiB)
+    CACHE_MIB=$(( CACHE_MIB - 448 ))
 fi
 
 for f in "$BIN_DIR/llama-server" "$MODEL" "$PLE"; do
@@ -118,7 +153,22 @@ export EMBER_GPU_PENALTIES_MTP="${EMBER_GPU_PENALTIES_MTP:-1}"
 export EMBER_VK_BK256_MAX_N="${EMBER_VK_BK256_MAX_N:-32}"
 export EMBER_SAM_DRAFT="$SAM_DRAFT"
 export EMBER_SAM_ADAPTIVE="$SAM_ADAPTIVE"
+export EMBER_SAM_BURST_N="$SAM_BURST_N"
+export EMBER_SESSION_SAM="$SESSION_SAM"
+export EMBER_SAM_GRAMMAR_MASK="$SAM_GRAMMAR_MASK"
+if [[ -n "$REPO_SAM_DIR" ]]; then
+    export EMBER_REPO_SAM_DIR="$REPO_SAM_DIR"
+    export EMBER_REPO_SAM_MAX_TOK="$REPO_SAM_MAX_TOK"
+fi
+export EMBER_DFLASH2_ATTN_TAP=1
+export EMBER_DFLASH2_N_MAX="$DFLASH2_N_MAX"
+export EMBER_DFLASH2_COST_MODEL="$DFLASH2_COST_MODEL"
+export EMBER_DFLASH2_PENALTY_SYNC=1
+export EMBER_DFLASH2_GRAMMAR_MASK=1
+export EMBER_DFLASH2_DRAFT_TEMP_SCALE="$DFLASH2_TEMP_SCALE"
+export EMBER_DFLASH2_VOCAB_MAP="$DFLASH2_VOCAB_MAP"
 export EMBER_MTP_COST_MODEL="$MTP_COST_MODEL"
+export EMBER_SPEC_LOSSY_TAU="$SPEC_LOSSY_TAU"
 export EMBER_MULTI_GRAPH_CACHE="$MULTI_GRAPH_CACHE"
 export EMBER_MOE_WATERFILL="$MOE_WATERFILL"
 export EMBER_MOE_WARM_PROFILE="$WARM_PROFILE"
@@ -126,8 +176,31 @@ export EMBER_VK_MULTI_ADD="$MULTI_ADD"
 export EMBER_VK_HC_POST_FUSE="$HC_POST_FUSE"
 
 OT_SPEC='token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
-if [[ "$GPU_MTP" == "1" ]]; then
-    OT_SPEC='blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
+SPEC_ARGS=()
+if [[ "$SPEC_MODE" == "dflash2" ]]; then
+    SPEC_ARGS=(
+        --spec-type draft-dflash2
+        -md "$DRAFT_MODEL"
+        -ngld 99
+        -ctkd f16 -ctvd f16
+        --spec-draft-n-ubatch "$DFLASH2_UB"
+        --spec-draft-n-max "$SAM_N_MAX"
+        --spec-draft-n-min 1
+        --spec-draft-p-min 0
+    )
+    if [[ "$DFLASH2_SAMPLING" == "probabilistic" ]]; then
+        SPEC_ARGS+=(--spec-draft-sampling probabilistic)
+    fi
+else
+    if [[ "$GPU_MTP" == "1" ]]; then
+        OT_SPEC='blk\.40\.ffn_.*_exps\.weight=Vulkan0,token_embd\.weight=CPU,per_layer_token_embd\.weight=CPU'
+    fi
+    SPEC_ARGS=(
+        --spec-type draft-mtp
+        --spec-draft-n-max "$MTP_DRAFT"
+        --spec-draft-p-min "$MTP_PMIN"
+        --spec-draft-type-k "$CTK" --spec-draft-type-v "$CTV"
+    )
 fi
 
 EXTRA_CMD=()
@@ -138,8 +211,8 @@ if [[ "$REASONING_BUDGET" != "-1" ]]; then
     EXTRA_CMD+=(--reasoning-budget "$REASONING_BUDGET")
 fi
 
-echo "Starting Qwen4-35B-A3B Polaris Quasar v10 (128K) on http://$HOST:$PORT"
-echo "  model=$(basename "$MODEL") | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | vocab_map=$DRAFT_VOCAB_MAP | cost_model=$MTP_COST_MODEL | sam=$SAM_DRAFT/adaptive=$SAM_ADAPTIVE | mgraph=$MULTI_GRAPH_CACHE | waterfill=$MOE_WATERFILL | rbudget=$REASONING_BUDGET | pp=$PRESENCE_PENALTY/$REPEAT_LAST_N"
+echo "Starting Qwen4-35B-A3B Polaris Quasar v11 (128K) on http://$HOST:$PORT"
+echo "  model=$(basename "$MODEL") | spec=$SPEC_MODE(df=$DFLASH2_N_MAX/sam=$SAM_N_MAX/$DFLASH2_SAMPLING) | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | session_sam=$SESSION_SAM | repo_sam=${REPO_SAM_DIR:-off} | tau=$SPEC_LOSSY_TAU | pp=$PRESENCE_PENALTY/$REPEAT_LAST_N"
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \
@@ -158,10 +231,7 @@ exec "$BIN_DIR/llama-server" \
     -lzm on \
     --poll 100 \
     --cache-ram "$CACHE_RAM" \
-    --spec-type draft-mtp \
-    --spec-draft-n-max "$MTP_DRAFT" \
-    --spec-draft-p-min "$MTP_PMIN" \
-    --spec-draft-type-k "$CTK" --spec-draft-type-v "$CTV" \
+    "${SPEC_ARGS[@]}" \
     --presence-penalty "$PRESENCE_PENALTY" \
     --repeat-last-n "$REPEAT_LAST_N" \
     --jinja \

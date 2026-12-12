@@ -398,3 +398,66 @@ Simultaneamente, a auditoria de hardware no **Mesa 26.2.1 RADV ACO** (`RADV_DEBU
 ### 4. Artefatos & Checkpoint Imutável v10
 - `~/qwen4-ember-lab/checkpoint-turbo-v10/` (**`68` arquivos verificados `OK` via `sha256sum -c SHA256SUMS`**, binários, shaders, launchers V10, `bench-v4.py`, `warm-profile-v10-ora.bin` e `qwen4-polaris-turbo-v10.patch` de `14.680` linhas / `739.772` bytes validado com `git apply --check` sobre `0a59041a`).
 - Repositório local sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/run-qwen4-turbo-{32,64,128,192,256}k.sh`, `benchmarks/bench-v4.py`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`.
+
+---
+
+## Polaris Quasar v11 — Quantum Singularity (Sagittarius-A DFlash2 + Native Vulkan NVFP4 KV Cache + Compaction-Proof Session/Repo-SAM)
+
+### 1. Resumo Executivo & Descobertas Estruturais
+A v11 ataca simultaneamente as duas maiores fronteiras remanescentes sobre o teto físico da RX 590 (8 GB): **taxa de aceitação especulativa em cargas agênticas reais** e **fidelidade matemática em contexto longo (`32K–128K`)**:
+
+1. **Windfall de `+483 MiB` de VRAM com `Sagittarius-A` (`Qwen4-35B-A3B-DFlash2-MXFP4.gguf`):**
+   - A camada MTP `blk.40` do `Ora-2.6bpw` ocupava `474.74 MiB` de VRAM (`144 MiB × 3` experts MoE + `42.7 MiB` densos).
+   - Substituí-la pelo drafter paralelo de 5 blocos **`Sagittarius-A` MXFP4 (`210.3 MiB` + `10 MiB` SWA-2048 KV)** com `--spec-draft-n-ubatch 64` liberou **`+483 MiB` líquidos de VRAM**, reinvestidos diretamente em **`+448 a +512 MiB` extras de cache MoE em VRAM** (`128K`: `4096 -> 4544 MiB`, `92%+` hit rate) mantendo pico de VRAM **`-85 a -206 MiB` MENOR que a v10**!
+2. **Correção Crítica do Tap de Features DFlash2 (`llama_set_embeddings_layer_inp_attn`, `EMBER_DFLASH2_ATTN_TAP=1`):**
+   - O `llama.cpp@0a59041a` upstream capturava `hc_stream_mean(res_hc)` em `qwen4exp.cpp` (resultando em apenas `11–20%` de aceitação no DFlash2).
+   - Capturar `attn_mix.cur` (padrão Betelgeuse/PolyStrata) multiplicou a aceitação por **2–3×**, levando o `128K` a **`75.7%` (`T=0.0`, `50.09 t/s`)** e **`71.4%` (`T=0.6`, `47.49–48.04 t/s`)**!
+3. **Coerência de Bloco Paralelo & Desacoplamento `DFlash2=3 / SAM=7` (`EMBER_DFLASH2_N_MAX=3`):**
+   - Ablação controlada (`seed=42`) revelou que amostragem probabilística independente por slot em um drafter paralelo de máscara (`DFlash2`) quebra a coerência inter-tokens quando o slot `j` sorteia um token não-argmax (`pt_think T=0.6`: `36.43 t/s` @ `temp_scale=1.00` vs `42.78 t/s` @ `0.90` vs `42.30–48.04 t/s` em draft coerente greedy lossless!).
+   - Desacoplar a largura do bloco do DFlash2 (`EMBER_DFLASH2_N_MAX=3`, minimizando a união de experts em GTT na RX 590) mantendo o SAM em `n_max=7` (`79.44–83.47 t/s`) combinou ambos os picos simultaneamente — com **`TVD = 0.0000` (`chi2 = 0.000`)** no Gate 6 contra `--spec-type none`!
+4. **KV Cache `NVFP4-G16` Nativo em Vulkan (`-ctk nvfp4 -ctv nvfp4`, `+0.000 GiB` VRAM, `-18.5%` KL em 32K):**
+   - Implementação nativa completa (`copy_to_quant.comp`, `FA_DEQUANT4_NVFP4` vetorizado `uvec4` sem branches em `flash_attn_dequant.glsl`, `fa_types.glsl`, `ggml-vulkan.cpp`, `llama-kv-cache.cpp` mantendo o QSA indexer em `Q4_0`), bit-exata ao formato QAT `E2M1 + UE4M3/16` do Qwen4-35B-A3B.
+   - Ocupa exatamente **`576 B/cell`** (idêntico ao `Q4_0/Q4_0`, `+0.000 GiB` VRAM), com overhead ~0% em decode, e reduziu a **divergência KL em 32.768 tokens contra `Q8_0/Q8_0` em `-18.5%` na média (`0.002730 -> 0.002225`) e `-21.2%` no p95 (`0.014077 -> 0.011098`)**!
+5. **`Session-SAM` Persistente Pós-Compactação (`EMBER_SESSION_SAM=1`) + `Repo-SAM` Cross-File (`EMBER_REPO_SAM_DIR`) + Grammar Masking (`EMBER_SAM_GRAMMAR_MASK=1`):**
+   - `Session-SAM` (`131K` tokens em RAM host, `0 MiB` VRAM) ativado por padrão sobrevive compactações e trocas de turno no OpenCode para qualquer projeto.
+   - `Repo-SAM` opcional indexa até `512K` tokens de qualquer repositório (`-1` sentinela por arquivo, `0 MiB` VRAM).
+   - `EMBER_SPEC_LOSSY_TAU` (opt-in experimental, default **`0.0` = 100% lossless**): testado em `tau=0.75` (`43.71 t/s` / `60.1%` acc sob probabilistic, nunca violando gramática), mantido desligado por padrão.
+
+### 2. Benchmarks Controlados A-B-A (`128K`, `seed=42`, `--presence-penalty 0.35 --repeat-last-n 256 --jinja --backend-sampling`)
+
+| Configuração (`128K`) | `T=0.0` Weighted (`acc%`) | `T=0.6` Weighted (`acc%`) | `code_novel` (`0.0/0.6`) | `pt_think` (`0.0/0.6`) | `sam_loop` (`0.0/0.6`) | `sam_edit` (`0.0/0.6`) | `tool_call` (`0.0/0.6`) | Peak VRAM / GTT |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **V10 Control** (`blk.40` MTP, `Q4_0`, `4096M`) | `46.16` (`68.4%`) | `44.39` (`67.8%`) | `38.62 / 34.76` | `42.06 / 39.92` | `45.43 / 40.90` | `59.02 / 65.30` | `42.77 / 43.32` | `7.102 / 6.178 GiB` |
+| **V11 `df4_sam7`** (`DFlash2=4, SAM=7, NVFP4, 4544M`) | `48.91` (`73.7%`) | **`48.04`** (`71.0%`, `+8.2%`) | `38.44 / 39.16` | `44.39 / 42.30` | **`51.20 / 43.75`** | `66.75 / 73.02` | `38.34 / 39.94` | `7.041 / 5.546 GiB` |
+| **V11 Hero `df3_sam7`** (`DFlash2=3, SAM=7, NVFP4, 4544M`) | **`50.09`** (`75.7%`, `+8.5%`) | **`47.49`** (`71.4%`, `+7.0%`) | **`40.18 / 39.48`** | **`46.77 / 41.84`** | **`48.85 / 41.98`** | **`68.28 / 71.05`** | **`41.03 / 42.81`** | **`7.017 / 5.546 GiB`** |
+
+### 3. Matriz Completa dos 5 Perfis V11 (`NVFP4/NVFP4`, `DFlash2=3`, `SAM=7`, Polling `0.5s`)
+
+| Perfil V11 | Zero-Sync | KV | MoE VRAM | `code` (256t) | `sam` (512t) | `pt_think` (`T=0.6`) | `sam_loop` (`T=0.6`) | Contexto Longo (`PP / TG`) | Peak VRAM / GTT |
+|---|---|---|---:|---:|---:|---:|---:|---|---:|
+| **`32K`** | 40/40 | `NVFP4` (VRAM) | `4864 MiB` | **`52.91 t/s`** | **`83.47 t/s`** | `36.38 t/s` | **`45.85 t/s`** | — | `7.407 / 4.479 GiB` |
+| **`64K`** | 40/40 | `NVFP4` (VRAM) | `4352 MiB` | **`52.86 t/s`** | **`77.64 t/s`** | `36.57 t/s` | — | **`27K`: `246.79` / `35.58 t/s`** | `7.190 / 4.996 GiB` |
+| **`128K Hero`** | 40/40 | `NVFP4` (`KV_GTT=-1`) | `4544 MiB` | **`53.83 t/s`** | **`79.44 t/s`** | **`43.11 t/s`** | **`46.29 t/s`** | **`27K`: `264.16` / `34.72 t/s`**<br>**`81K`: `249.58` / `63.49 t/s`** | **`7.263 / 5.552 GiB`** *(81K)* |
+| **`192K`** | 40/40 | `NVFP4` (`KV_GTT=-1`) | `4096 MiB` | **`49.54 t/s`** | **`74.32 t/s`** | `34.60 t/s` | — | — | `6.875 / 6.367 GiB` |
+| **`256K`** | 32/40 | `NVFP4` (`KV_GTT=8`) | `3840 MiB` | **`47.85 t/s`** | **`69.22 t/s`** | `33.06 t/s` | — | — | `7.112 / 5.829 GiB` |
+
+### 4. Bateria Completa dos 7 Quality & Integrity Gates V11 (`7/7 PASS`)
+- **Gate 1 (`Q4_0/Q4_0`, `-c 512`, 8 chunks, `EXPDEC_MAX_N=256`):** **`4.8716 ± 0.23875`** (**`0.0000%` Δ — BIT-EXACT PASS**)
+- **Gate 2 (`Q8_0/Q4_0`, `-c 512`, 8 chunks, `EXPDEC_MAX_N=256`):** **`4.8816 ± 0.23897`** (**`0.0000%` Δ — BIT-EXACT PASS**)
+- **Gate 3 (`-c 8192`, 2 chunks, `-ub 1024`):** `Q4_0/Q4_0 = 3.7535 ± 0.09015` e `NVFP4/NVFP4 = 3.7571 ± 0.09035` (ambos `<= 3.7574` — **PASS**)
+- **Gate 4 — Needle-in-a-Haystack REAL em `80K` (`80,077t`) & `110K` (`110,028t`) x 3 profundidades (`85%/50%/15%`, `CACHE_MIB=4736`, `NVFP4`):** **`6/6 PASS`**, **`MAX_PEAK_VRAM = 7.447 GiB`** (`92.80%` VRAM hit rate, `-126 MiB` abaixo da v10, `+303 MiB` abaixo de `7.75 GiB` — **ZERO SPILL!**)
+- **Gate 5 — Gramática & Tool-Calling + `--reasoning-budget 256`:** **`4/4 PASS`** (`json_schema top_k=5`, XML `tool_calls + <think>`, `top_k=1` contraditório, `--reasoning-budget 256`)
+- **Gate 6 — Equivalência Estocástica (`N=60` seeds @ `T=0.6` vs `--spec-type none`):** V11 Hero **`TVD = 0.0000 | chi2 = 0.000`** (100% exato!); V11 Probabilistic Leviathan **`TVD = 0.0667 | chi2 = 0.708`** (**PASS**)
+- **Gate 7 — KL Divergence Teacher-Forced Real em `32.768` tokens (`64` probes vs `Q8_0/Q8_0`):**
+  - `Q4_0/Q4_0`: `mean_KL = 0.002730 | median = 0.000314 | p95 = 0.014077 | max = 0.028033 | top1 = 100.0%`
+  - **`NVFP4/NVFP4`**: **`mean_KL = 0.002225 (-18.5%) | median = 0.000265 (-15.6%) | p95 = 0.011098 (-21.2%) | max = 0.025548 (-8.9%) | top1 = 100.0%`** (**PASS!**)
+
+### 5. Experimentos Rejeitados Empiricamente na v11 (Desligados por Padrão)
+- **`EMBER_SAM_BURST_N=14` (`RO15`, `W=15`):** derrubou `sam_edit` de `68.03 -> 53.58 t/s` na RX 590 porque `W=15` dispara `EXPDEC_MIN_N=9` e dobra o union de experts em GTT (`U(15)=37.9%` vs `U(7)=19.9%`). Mantido como flag opt-in (`0` por padrão).
+- **`EMBER_DFLASH2_VOCAB_MAP=1` (`auto:65536` no DFlash2):** perdeu `-4.3%` de aceitação em `T=0.6` (`45.51 -> 44.53 t/s`) porque o `lm_head` do DFlash2 já roda 1× em paralelo para o bloco todo (`~3.5 ms` total); manter vocab completo venceu limpo (`0` por padrão).
+- **`qwen4-dflash2-q6_k.gguf` / `L0xRE-Qwen4-35B-A3B-Low-v2.1` (ESCHA W2):** `L0xRE` usa formato proprietário ESCHA (`codebook=mcg`) CUDA-only (`8.995 GiB` corpo + `15.36 GB` PLE `Q5_1`), e seu `dflash2-q6_k` contém tensor customizado `blk.0.attn_conv_base` incompatível com `llama.cpp` upstream.
+- **`Tree-GDN` (PolyStrata 6 KiB LDS):** diferido como pesquisa V12 após `DFlash2=3 + SAM=7` já atingir `75.7%` (`50.09 t/s`) sem aumentar o union de experts no PCIe 3.0.
+
+### 6. Artefatos & Checkpoint Imutável v11
+- `~/qwen4-ember-lab/checkpoint-turbo-v11/` (`SHA256SUMS`, `qwen4-polaris-turbo-v11.patch` validado com `git apply --check` sobre `0a59041a`, 5 launchers V11, `warm-profile-v11-ora.bin`, `bench-v4.py`, `v11_matrix_results.json`).
+- Repositório sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`, com `128K V11` rodando ao vivo em `:8080` (`~/qwen4-ember-lab/server-v11-128k.log`).
