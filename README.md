@@ -131,12 +131,25 @@ Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly 
 
 ### 4. Real-World OpenCode Production Session Telemetry (`128K`, Up to `105K` Context)
 
-| Production Metric (Live OpenCode Agentic Coding) | Quasar v9 (`417 turns`, `555K` tok) | **Quasar v11 (`92 turns`, `157K` tok, up to `105K` ctx)** | Real-World Delta |
-|---|---:|---:|---:|
-| **Weighted TG (sustained)** | `34.47 t/s` | **`37.85 t/s`** (median `38.30`, peak **`51.75 t/s`**) | **`+9.8%` (`+3.38 t/s`)** |
-| **Real Draft Acceptance** | `45.9%` | **`63.9%`** (`95,016 / 148,793`) | **`+18.0 p.p.` (`+39%` rel.)** |
-| **Turns `>= 35 t/s`** | `65.2%` (`272/417`) | **`77.2%` (`71/92`)** | **`+12.0 p.p.`** |
-| **Peak VRAM @ `105K` Context** | `~7.54 GiB` | **`7.268 GiB`** *(v11.1 `4736M`: `7.447 GiB` @ `110K`)* | **Zero Spill (`+303 MiB` headroom)** |
+| Production Metric (Live OpenCode Agentic Coding) | Quasar v9 (`417 turns`, `555K` tok) | Quasar v11.0 (`92 turns`, `157K` tok) | **Quasar v11.1 (`82 turns`, `103K` tok)** | Jump (v11.1 vs v9) |
+|---|---:|---:|---:|---:|
+| **Weighted TG (sustained)** | `34.47 t/s` | `37.85 t/s` | **`39.69 t/s`** (peak **`70.57 t/s`**!) | **`+15.1%` (`+5.22 t/s`)** |
+| **Real Draft Acceptance** | `45.9%` | `63.9%` | **`68.6%`** (`62,614 / 91,217`) | **`+22.7 p.p.` (`+49.5%` rel.)** |
+| **Turns `>= 45 t/s`** | `18.9%` (`79/417`) | `8.7%` (`8/92`) | **`26.8%` (`22/82`)** | **`+7.9 p.p.`** |
+| **Slow Turns `< 20 t/s` (Death Loops)** | `17` (`min 11.84`) | `5` (`min 15.31`) | **`0 (ZERO!)`** (`min 22.56 t/s`) | **100% Eliminated** |
+| **MoE VRAM Hit Rate (`40,014` steps)** | `~89%` | `~91.3%` | **`95.49%`** (`40.3M / 42.2M` hits!) | **`+6.5 p.p.`** |
+| **VRAM @ `105K` Context** | `~7.54 GiB` | `7.268 GiB` | **`7.427 GiB`** (`+323 MiB` free!) | **Zero Spill** |
+
+### 5. Opt-In Relaxed Typical Acceptance Pareto Frontier (`SPEC_LOSSY_TAU`, Default `0.0` = 100% Lossless)
+
+*Never enabled by default; strictly bypassed whenever active grammar (`json_schema` / XML `<tool_call>`) or `EOG` is active (`128K`, `T=0.6`, `seed=42`, `CACHE=4736`, `NVFP4/NVFP4`):*
+
+| `SPEC_LOSSY_TAU` | Weighted TG | `pt_think` | `code_novel` | `sam_loop` | `sam_edit` | Quality Smoke (`math/code/json/tool`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`0.0` (100% Lossless default)** | `48.50 t/s` | `38.74 t/s` | `34.93 t/s` | `44.70 t/s` | `91.99 t/s` | `5/5 PASS` |
+| **`0.85` (Ultra-conservative opt-in)** | **`53.16 t/s` (`+9.6%`)** | **`42.95 t/s`** | `38.84 t/s` | **`50.82 t/s`** | `92.23 t/s` | `5/5 PASS` |
+| **`0.75`** | **`53.37 t/s` (`+10.0%`)** | `42.12 t/s` | `39.94 t/s` | **`50.97 t/s`** | **`92.38 t/s`** | `5/5 PASS` |
+| **`0.65`** | **`54.51 t/s` (`+12.4%`)** | `42.89 t/s` | **`42.51 t/s` (`+21.7%`)** | `50.58 t/s` | `92.37 t/s` | `5/5 PASS` |
 
 ---
 

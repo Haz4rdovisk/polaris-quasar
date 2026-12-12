@@ -472,6 +472,14 @@ A v11 ataca simultaneamente as duas maiores fronteiras remanescentes sobre o tet
      - **Vencedor Unânime v11.1 (`CACHE_MIB=4736, GTT_MIB=4600, KV_GTT=-1, ESCAPE=1`):** **`code = 55.52 t/s` (+3.1%)**, **`sam = 82.12 t/s` (+3.4%)**, **`long80k = 65.16 t/s` (+2.6%)**, `91.20%–92.80%` hit rate (`-2.000` swaps), e **`pkVRAM = 7.450 GiB` em `81K` / `7.447 GiB` em `110.028` tokens reais (`6/6` NIH PASS, `+303 MiB` livres!)**.
      - *Explicação arquitetural:* como a QSA esparsa (`top_k=2048`) lê apenas `~11.5 MiB/passo` de KV em GTT, enquanto o MoE executa em todas as 40 camadas, investir a VRAM sobressalente em **mais experts residentes (`4736 MiB`)** supera mover KV para GDDR5 tanto em throughput quanto em margem de segurança VRAM!
 
+- **Sessão Real OpenCode V11.1 (`82` turnos, `102.595` tokens gerados, `104.826` tokens de contexto):**
+  - **Weighted TG real:** **`39.69 t/s`** (**`+15.1%`** sobre V9 `34.47 t/s`, pico **`70.57 t/s`**!), **`26.8%`** dos turnos `>= 45 t/s` (`22/82`), **`0` turnos abaixo de `20 t/s`** (`min = 22.56 t/s`, eliminando 100% dos death loops!), **aceitação real `68.6%`** (`62.614 / 91.217`, `mean_len = 3.23`), **`95.49%` de VRAM hit rate** ao longo de `40.014` steps (`40.3M / 42.2M` hits!), e VRAM de apenas **`7.427 GiB`** (`+323 MiB` livres!).
+- **Curva Pareto Opt-In `EMBER_SPEC_LOSSY_TAU` no Caminho Hero (`common_sampler_sample_and_accept_n`, padrão `0.0` = 100% lossless, estritamente desativado sob gramática/JSON/`<tool_call>` e `EOG`):**
+  - `tau = 0.0` (lossless): `48.50 t/s` (`pt=38.74`, `code=34.93`, `loop=44.70`, `edit=91.99`) | qualidade `5/5`
+  - **`tau = 0.85` (ultra-conservador):** **`53.16 t/s` (`+9.6%`!)** (`pt=42.95`, `code=38.84`, `loop=50.82`, `edit=92.23`) | qualidade `5/5`
+  - `tau = 0.75`: **`53.37 t/s` (`+10.0%`)** (`pt=42.12`, `code=39.94`, `loop=50.97`, `edit=92.38`) | qualidade `5/5`
+  - `tau = 0.65`: **`54.51 t/s` (`+12.4%`)** (`pt=42.89`, `code=42.51`, `loop=50.58`, `edit=92.37`) | qualidade `5/5`
+
 ### 7. Artefatos & Checkpoint Imutável v11 / v11.1
 - `~/qwen4-ember-lab/checkpoint-turbo-v11/` (`SHA256SUMS`, `qwen4-polaris-turbo-v11.patch` validado com `git apply --check` sobre `0a59041a`, 5 launchers V11.1, `warm-profile-v11-ora.bin`, `bench-v4.py`, `v11_matrix_results.json`, `v11_1_ab.json`).
 - Repositório sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`, com `128K V11.1` (`CACHE=4736`, `ESCAPE=1`, `NVFP4`) rodando ao vivo em `:8080` (`~/qwen4-ember-lab/server-v11-128k.log`).
