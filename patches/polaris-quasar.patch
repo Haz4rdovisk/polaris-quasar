@@ -11,7 +11,7 @@ index 09650bf..f82bb92 100644
      GGML_TYPE_Q5_1,
  };
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd9..6c89a1e 100644
+index 078bfd9..6898471 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -169,6 +169,7 @@ struct common_sampler {
@@ -46,10 +46,20 @@ index 078bfd9..6c89a1e 100644
          LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
  
          params.backend_sampling = false;
-@@ -481,6 +490,36 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
+@@ -481,6 +490,46 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
      return true;
  }
  
++static bool grammar_actively_constraining(struct common_sampler * gsmpl) {
++    if (!grammar_should_apply(gsmpl)) {
++        return false;
++    }
++    if (gsmpl->params.grammar_lazy && llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr)) {
++        return false;
++    }
++    return true;
++}
++
 +struct llama_sampler * common_sampler_clone_active_grammar(const struct common_sampler * gsmpl) {
 +    if (!gsmpl || !gsmpl->grmr) {
 +        return nullptr;
@@ -83,7 +93,7 @@ index 078bfd9..6c89a1e 100644
  void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated) {
      if (!gsmpl) {
          return;
-@@ -521,6 +560,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
+@@ -521,6 +570,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
      }
  
      gsmpl->reset();
@@ -91,7 +101,7 @@ index 078bfd9..6c89a1e 100644
  }
  
  struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-@@ -634,8 +674,64 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+@@ -634,8 +684,64 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
          if (id != LLAMA_TOKEN_NULL) {
              LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
  
@@ -158,7 +168,7 @@ index 078bfd9..6c89a1e 100644
  
              for (size_t i = 0; i < cur_p.size; ++i) {
                  if (cur_p.data[i].id == id) {
-@@ -688,6 +784,22 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+@@ -688,6 +794,22 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
  
      llama_sampler_apply(chain, &cur_p);
  
@@ -181,7 +191,7 @@ index 078bfd9..6c89a1e 100644
      GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
  
      id = cur_p.data[cur_p.selected].id;
-@@ -704,16 +816,49 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+@@ -704,16 +826,52 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
      const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
  
      size_t i = 0;
@@ -199,10 +209,13 @@ index 078bfd9..6c89a1e 100644
 +        const bool was_bks = common_sampler_can_use_backend(gsmpl);
 +        llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
 +
-+        // V11.2 Opt-In Relaxed Typical Acceptance (default 0.0 = 100% OFF / lossless; never touches grammar or EOG!)
++        // V12.1 Opt-In Relaxed Typical Acceptance (default 0.0 = 100% OFF / lossless;
++        // never touches active grammar, control tokens like <tool_call>/<think>, or EOG;
++        // allows relaxation while a lazy tool grammar is awaiting trigger!)
 +        if (ember_hero_lossy_tau > 0.0f && draft[i] != id &&
-+            !grammar_first && !grammar_should_apply(gsmpl) &&
-+            !llama_vocab_is_eog(vocab, id) && !llama_vocab_is_eog(vocab, draft[i])) {
++            !grammar_first && !grammar_actively_constraining(gsmpl) &&
++            !llama_vocab_is_eog(vocab, id) && !llama_vocab_is_eog(vocab, draft[i]) &&
++            !llama_vocab_is_control(vocab, id) && !llama_vocab_is_control(vocab, draft[i])) {
 +            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
 +            if (cur_p != nullptr && cur_p->size > 0) {
 +                float p_max = 0.0f;
@@ -233,7 +246,7 @@ index 078bfd9..6c89a1e 100644
              break;
          }
      }
-@@ -729,6 +874,118 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+@@ -729,6 +887,119 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
      return result;
  }
  
@@ -267,8 +280,9 @@ index 078bfd9..6c89a1e 100644
 +
 +    auto maybe_relax = [&](llama_token id, llama_token cand) -> llama_token {
 +        if (ember_hero_lossy_tau > 0.0f && cand != LLAMA_TOKEN_NULL && cand != id &&
-+            !grammar_first && !grammar_should_apply(gsmpl) &&
-+            !llama_vocab_is_eog(vocab, id) && !llama_vocab_is_eog(vocab, cand)) {
++            !grammar_first && !grammar_actively_constraining(gsmpl) &&
++            !llama_vocab_is_eog(vocab, id) && !llama_vocab_is_eog(vocab, cand) &&
++            !llama_vocab_is_control(vocab, id) && !llama_vocab_is_control(vocab, cand)) {
 +            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
 +            if (cur_p != nullptr && cur_p->size > 0) {
 +                float p_max = 0.0f;
@@ -352,7 +366,7 @@ index 078bfd9..6c89a1e 100644
  static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
      for (size_t k = 0; k < n; ++k) {
          if (data[k].id == id) {
-@@ -800,9 +1057,27 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+@@ -800,9 +1071,27 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
              }
          }
  
