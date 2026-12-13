@@ -22,7 +22,7 @@ Out of the box, a 35B MoE model with `128K–256K` context exceeds 8 GB VRAM, st
 
 ## Models & Artifacts Used
 
-Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly inside **8 GB VRAM + 16 GB Host RAM**:
+Polaris Quasar v12 combines three open-weight artifacts designed to fit cleanly inside **8 GB VRAM + 16 GB Host RAM**:
 
 | Component | Artifact | Size | Placement | Purpose |
 |---|---|---:|---|---|
@@ -54,7 +54,7 @@ Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly 
 │  ┌──────────────────────────────┐     ┌───────────────────────────────────┐  │
 │  │  Sagittarius-A DFlash2 MXFP4 │     │  Target Qwen4-35B-A3B (Ora-2.6)   │  │
 │  │  (210 MiB + 10 MiB SWA KV)   │     │  • 40/40 Zero-Sync Disjoint MoE   │  │
-│  │  • Taps attn_mix.cur (fixed) │────▶│    VRAM (4544 MiB) + GTT (4463M)  │  │
+│  │  • Taps attn_mix.cur (fixed) │────▶│    VRAM (4736 MiB) + GTT (4600M)  │  │
 │  │  • Decoupled n_max=3 block   │     │    Water-Filling + 40KiB WarmProf │  │
 │  │  • RX 590 expert-union cost  │     │  • Fused Gate+Up+SwiGLU (40/40)   │  │
 │  │  • Target penalty + grammar  │     │  • Direct Compact Sparse QSA (8M) │  │
@@ -69,24 +69,24 @@ Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly 
 ### End-to-End Token Step Lifecycle
 1. **Zero-Cost Exact-Match Drafting (`Slot-SAM -> Session-SAM -> Repo-SAM`):** Before touching the GPU drafter, the `O(1)` Suffix Automaton hierarchy checks the current prompt, the compaction-proof `131K` session ring, and (if configured) the project repository. On verbatim code edits, symbols, or repeated structures, it emits up to **7 tokens in `0.00 ms`**, filtered through the active JSON/XML grammar (`EMBER_SAM_GRAMMAR_MASK=1`).
 2. **Parallel Neural Drafting (`Sagittarius-A DFlash2`):** When SAM misses, the 5-block MXFP4 DFlash2 drafter runs a single parallel pass conditioned on the target model's **`attn_mix.cur`** hidden states (`EMBER_DFLASH2_ATTN_TAP=1`), synchronized with target `--presence-penalty` / `--repeat-last-n`, masked by active grammar, and pruned by the exact RX 590 MoE expert-union latency curve (`EMBER_DFLASH2_N_MAX=3`).
-3. **Zero-Sync Disjoint VRAM + GTT Verification:** The target model verifies all candidate tokens in one Vulkan command submission across all 40 layers without CPU round-trips. Hot experts (`~92%` hit rate, pre-populated via marginal-gain water-filling from `warm-profile-v11-ora.bin`) execute from GDDR5 VRAM; cold experts stream directly from host GTT at **`10.40 GB/s`** through fused `Gate+Up+SwiGLU` Polaris10 GCN shaders (`0` register spills across all pipelines).
+3. **Zero-Sync Disjoint VRAM + GTT Verification:** The target model verifies all candidate tokens in one Vulkan command submission across all 40 layers without CPU round-trips. Hot experts (`92–95.5%` hit rate, pre-populated via marginal-gain water-filling from `warm-profile-v12-ora.bin`) execute from GDDR5 VRAM; cold experts stream directly from host GTT at **`10.40 GB/s`** through fused `Gate+Up+SwiGLU` Polaris10 GCN shaders (`0` register spills across all pipelines).
 4. **Native Vulkan `NVFP4-G16` QSA Attention & Lossless Acceptance:** Attention layers read/write native `E2M1 + UE4M3/16` (`NVFP4`) KV blocks (`576 bytes/cell`, bit-exact to Qwen4's QAT KV format) via branchless vectorized `uvec4` shaders (`flash_attn_dequant.glsl`), keeping the QSA Lightning Indexer in `Q4_0` with a fixed `8 MiB` compact sparse index buffer. Verified tokens are accepted losslessly (`TVD = 0.0000` vs `--spec-type none`).
 
 ---
 
 ## Core Technology Stack
 
-### 1. Native Vulkan `NVFP4-G16` KV Cache (`-ctk nvfp4 -ctv nvfp4`) — *New in v11*
+### 1. Native Vulkan `NVFP4-G16` KV Cache (`-ctk nvfp4 -ctv nvfp4`) — *v11+*
 - Qwen4-35B-A3B was QAT-trained with **NVFP4 (`E2M1` + `UE4M3` per 16 elements)** KV cache. Standard `Q4_0` introduces asymmetric quantization drift that compounds at long context.
-- V11 implements full native Vulkan GPU `NVFP4` KV quantization and FlashAttention dequantization ([`copy_to_quant.comp`](shaders/copy_to_quant.comp), [`fa_types.glsl`](shaders/fa_types.glsl), [`flash_attn_dequant.glsl`](shaders/flash_attn_dequant.glsl), `ggml-vulkan.cpp`, `llama-kv-cache.cpp`).
+- Implements full native Vulkan GPU `NVFP4` KV quantization and FlashAttention dequantization ([`copy_to_quant.comp`](shaders/copy_to_quant.comp), [`fa_types.glsl`](shaders/fa_types.glsl), [`flash_attn_dequant.glsl`](shaders/flash_attn_dequant.glsl), `ggml-vulkan.cpp`, `llama-kv-cache.cpp`).
 - **Exact same memory footprint as `Q4_0` (`576 B/cell` = `+0.000 GiB` VRAM)**, `~0%` decode latency overhead, and empirically cuts **32,768-token KL divergence vs `Q8_0/Q8_0` by `-18.5%` mean and `-21.2%` at p95**.
 
-### 2. `Sagittarius-A` DFlash2 + `attn_mix.cur` Tap + Decoupled `DFlash2=3 / SAM=7` — *New in v11*
-- **VRAM Windfall (`+483 MiB`):** Skipping `blk.40` (`474.74 MiB`) and running `Sagittarius-A` (`210.3 MiB`) with `--spec-draft-n-ubatch 64` frees `+483 MiB` of VRAM, allowing `128K` MoE VRAM cache to jump from `4096 -> 4544 MiB` (`92%+` hit rate) while still peaking `-85 to -206 MiB` lower than v10.
+### 2. `Sagittarius-A` DFlash2 + `attn_mix.cur` Tap + Decoupled `DFlash2=3 / SAM=7` — *v11+*
+- **VRAM Windfall (`+483 MiB`):** Skipping `blk.40` (`474.74 MiB`) and running `Sagittarius-A` (`210.3 MiB`) with `--spec-draft-n-ubatch 64` frees `+483 MiB` of VRAM, allowing `128K` MoE VRAM cache to jump from `4096 -> 4736 MiB` (`92–95.5%` hit rate) while keeping comfortable VRAM headroom even at `110K` context (`7.447 GiB` peak).
 - **`attn_mix.cur` Tap (`llama_set_embeddings_layer_inp_attn`):** Fixes upstream `qwen4exp.cpp` (which tapped `hc_stream_mean`, yielding only `11–20%` acceptance) by tapping `attn_mix.cur`, lifting acceptance 2–3× to **`75.7%` (`T=0.0`) / `71.4%` (`T=0.6`)**.
-- **Parallel-Block Coherence & Decoupled Width:** Keeps DFlash2's 3-token parallel block coherent along the greedy mode (`EMBER_DFLASH2_N_MAX=3`, minimizing RX 590 PCIe expert union) while `SAM` retains full 7-token verbatim bursts (`79.44–83.47 t/s`), with target penalty sync and active grammar masking.
+- **Parallel-Block Coherence & Decoupled Width:** Keeps DFlash2's 3-token parallel block coherent along the greedy mode (`EMBER_DFLASH2_N_MAX=3`, minimizing RX 590 PCIe expert union) while `SAM` retains full 7-token verbatim bursts (`79.44–83.47 t/s`), with target penalty sync, `v*=0` low-acceptance escape valve, and active grammar masking.
 
-### 3. Compaction-Proof `Session-SAM` & Cross-File `Repo-SAM` — *New in v11*
+### 3. Compaction-Proof `Session-SAM` & Cross-File `Repo-SAM` — *v11+*
 - **`EMBER_SESSION_SAM=1` (on by default, `0 MiB` VRAM):** Persistent `131K`-token host-RAM Suffix Automaton that survives OpenCode context compactions and automatically accelerates any project you open.
 - **`EMBER_REPO_SAM_DIR` (optional, `0 MiB` VRAM):** Recursively indexes up to `512K` tokens across a codebase (skipping `.git`, `node_modules`, `build`, `dist`, binaries; `-1` file sentinels) for `0.00 ms` cross-file symbol drafting.
 - **`EMBER_SPEC_LOSSY_TAU` (opt-in research flag, default `0.0` = 100% lossless):** Experimental typical acceptance knob (never enabled by default; never bypasses grammar).
@@ -114,13 +114,13 @@ Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly 
 | **Quasar v11 (`DFlash2=4, SAM=7`, `NVFP4`, `4544 MiB`)** | `48.91` (`73.7%`) | **`48.04` (`71.0%`, `+8.2%`)** | `38.44 / 39.16` | `44.39 / 42.30` | **`51.20 / 43.75`** | `66.75 / 73.02` | `38.34 / 39.94` | `7.041 / 5.546 GiB` |
 | **Quasar v11 Hero (`DFlash2=3, SAM=7`, `NVFP4`, `4544 MiB`)** | **`50.09` (`75.7%`, `+8.5%`)** | **`47.49` (`71.4%`, `+7.0%`)** | **`40.18 / 39.48`** | **`46.77 / 41.84`** | **`48.85 / 41.98`** | **`68.28 / 71.05`** | **`41.03 / 42.81`** | **`7.017 / 5.546 GiB`** |
 
-### 2. Full 5-Profile V11 Matrix (`NVFP4/NVFP4`, `Sagittarius-A DFlash2=3`, `SAM=7`, `0.5s` VRAM/GTT Polling)
+### 2. Full 5-Profile V11–V12 Matrix (`NVFP4/NVFP4`, `Sagittarius-A DFlash2=3`, `SAM=7`, `0.5s` VRAM/GTT Polling)
 
 | Profile | Zero-Sync | KV Placement | MoE VRAM Cache | `code` (256t) | `sam` (512t) | `pt_think` (`T=0.6`) | `sam_loop` (`T=0.6`) | Long-Context (`PP / TG`) | Peak VRAM / GTT |
 |---|---|---|---:|---:|---:|---:|---:|---|---:|
 | **`32K`** | `40/40` | `NVFP4` (VRAM) | `4864 MiB` | **`52.91 t/s`** | **`83.47 t/s`** | `36.38 t/s` | **`45.85 t/s`** | — | `7.407 / 4.479 GiB` |
 | **`64K`** | `40/40` | `NVFP4` (VRAM) | `4352 MiB` | **`52.86 t/s`** | **`77.64 t/s`** | `36.57 t/s` | — | **`27K`: `246.79` / `35.58 t/s`** | `7.190 / 4.996 GiB` |
-| **`128K Hero` (v11.1)** | `40/40` | `NVFP4` (`KV_GTT=-1`) | `4736 MiB` | **`55.52 t/s`** | **`82.12 t/s`** | **`43.11 t/s`** | **`46.29 t/s`** | **`27K`: `260.17` / `33.73 t/s`**<br>**`81K`: `248.99` / `65.16 t/s`** | **`7.450 / 5.364 GiB`** *(81K)*<br>**`7.447 GiB`** *(110K NIH)* |
+| **`128K Hero` (v11.1 / v12)** | `40/40` | `NVFP4` (`KV_GTT=-1`) | `4736 MiB` | **`55.52 t/s`** | **`82.12 t/s`** | **`43.11 t/s`** | **`46.29 t/s`** | **`27K`: `260.17` / `33.73 t/s`**<br>**`81K`: `248.99` / `65.16 t/s`** | **`7.450 / 5.364 GiB`** *(81K)*<br>**`7.447 GiB`** *(110K NIH)* |
 | **`192K`** | `40/40` | `NVFP4` (`KV_GTT=-1`) | `4096 MiB` | **`49.54 t/s`** | **`74.32 t/s`** | `34.60 t/s` | — | — | `6.875 / 6.367 GiB` |
 | **`256K`** | `32/40` | `NVFP4` (`KV_GTT=8`) | `3840 MiB` | **`47.85 t/s`** | **`69.22 t/s`** | `33.06 t/s` | — | — | `7.112 / 5.829 GiB` |
 
