@@ -1,14 +1,14 @@
-# Polaris Quasar v11.1
+# Polaris Quasar v12
 
-> **High-throughput, long-context (`32K–256K`) Vulkan inference stack for Qwen4-35B-A3B MoE on legacy 8 GB AMD Polaris GPUs (`RX 590 / gfx803`) — hitting `55.52 t/s` (`128K` code), `82.12 t/s` (`128K` edit), `83.47 t/s` (`32K` edit), `65.16 t/s` (`81K` filled!), `50.09 t/s` (`T=0.0` weighted) / `47.49–48.04 t/s` (`T=0.6` OpenCode), and `-18.5%` lower 32K KL divergence via native Vulkan `NVFP4` KV cache, with `0` register spills and `7/7` Quality Gates passed.**
+> **High-throughput, long-context (`32K–256K`) Vulkan inference stack for Qwen4-35B-A3B MoE on legacy 8 GB AMD Polaris GPUs (`RX 590 / gfx803`) — hitting `55.52 t/s` (`128K` code), `82.12 t/s` (`128K` edit), `83.47 t/s` (`32K` edit), `65.16 t/s` (`81K` filled!), `50.09 t/s` (`T=0.0` lossless) / `45.12 t/s` weighted (`41.35–49.99 t/s` across ALL 5 scenarios with opt-in `SPEC_LOSSY_TAU=0.85`), `-18.5%` lower 32K KL divergence via native Vulkan `NVFP4` KV cache, and opt-in zero-VRAM `Tree-GDN` + `Unified CaDDTree`, with `0` register spills and `7/7` Quality Gates passed.**
 
 [![Engine](https://img.shields.io/badge/Engine-llama.cpp%20%40%200a59041-blue)](https://github.com/ggml-org/llama.cpp)
 [![Backend](https://img.shields.io/badge/Backend-Vulkan%20%2F%20Mesa%20RADV%20ACO-red)](https://docs.mesa3d.org/drivers/radv.html)
 [![Target GPU](https://img.shields.io/badge/Target%20GPU-AMD%20RX%20590%208GB%20(Polaris10%20%2F%20gfx803)-orange)](#target-hardware)
-[![Quality Gates](https://img.shields.io/badge/Quality%20Gates-7%2F7%20PASS%20(100%25%20Lossless)-brightgreen)](#quality--integrity-validation-77-gates-passed)
+[![Quality Gates](https://img.shields.io/badge/Quality%20Gates-7%2F7%20PASS%20(100%25%20Lossless%20Default)-brightgreen)](#quality--integrity-validation-77-gates-passed)
 [![License](https://img.shields.io/badge/License-MIT-lightgrey)](LICENSE)
 
-> **Relatório técnico completo em português (v3–v11):** [`docs/QWEN4-TURBO-REPORT.md`](docs/QWEN4-TURBO-REPORT.md)
+> **Relatório técnico completo em português (v3–v12):** [`docs/QWEN4-TURBO-REPORT.md`](docs/QWEN4-TURBO-REPORT.md)
 
 ---
 
@@ -91,7 +91,12 @@ Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly 
 - **`EMBER_REPO_SAM_DIR` (optional, `0 MiB` VRAM):** Recursively indexes up to `512K` tokens across a codebase (skipping `.git`, `node_modules`, `build`, `dist`, binaries; `-1` file sentinels) for `0.00 ms` cross-file symbol drafting.
 - **`EMBER_SPEC_LOSSY_TAU` (opt-in research flag, default `0.0` = 100% lossless):** Experimental typical acceptance knob (never enabled by default; never bypasses grammar).
 
-### 4. Polaris10 GCN / RADV ACO Foundation (v3–v10)
+### 4. Zero-VRAM `Tree-GDN` + Unified `CaDDTree` (Opt-In Research Engine) — *New in v12*
+- **Zero-VRAM Register Checkpoint (`0` LDS, `+0.000 GiB` VRAM):** Implements single-pass 2-branch tree verification directly inside [`gated_delta_net.comp`](shaders/gated_delta_net.comp) (`s_root[ROWS_PER_LANE]` register checkpoint with 8-bit `0xFF` bit-packing), [`ssm_conv.comp`](shaders/ssm_conv.comp) (fork-lag redirect), pure-DAG `ggml_concat` PLE lag redirect, `pos_relabel_no_shift` (zero double-RoPE / M-RoPE safe), `llama_kv_cache_iswa::tree_commit_branch` (covering `ctx_dft`), and separate MGC decode slots (`8..15`).
+- **Unified Cost-Model `CaDDTree` (`W=3/4` Budget-Neutral Swap):** Evaluates linear `W=1..4` vs tree `1+1 @ W=3` and `2+1 @ W=4` jointly on the live RX 590 verify curve without expanding to `W=5`.
+- **Honest A-B-A Policy (`TREE_GDN=0` by default):** Achieved **`33–38.5%`** Branch B hit rate and beat linear on hard coding/editing (`code_novel +2.4%`, `sam_edit +3.3%`), while linear `W=4` remained faster on repetitive loops (`sam_loop`) and overall weighted average (`41.73` vs `41.41 t/s` lossless; `45.12` vs `44.67 t/s` at `tau=0.85`). Following strict A-B-A discipline, `Tree-GDN` ships cleanly **opt-in (`TREE_GDN=0`)**.
+
+### 5. Polaris10 GCN / RADV ACO Foundation (v3–v10)
 - **Zero-Sync Disjoint VRAM + GTT Hybrid MoE (`EMBER_MOE_HYBRID_GTT=1`):** Wave-uniform VRAM/GTT expert routing (`0 MiB` duplication, `10.40 GB/s` GPU-direct PCIe 3.0), `40/40` fused `Gate+Up+SwiGLU` kernels, async CRF promotions, and real page-cache eviction (`MADV_PAGEOUT` + `MADV_DONTNEED`).
 - **Marginal-Gain Water-Filling & 40 KiB Warm Profiles (`EMBER_MOE_WATERFILL=1`):** Allocates per-layer `n_hot` slots globally by marginal probability mass (`+70%` cold-start TG).
 - **Polaris10 Compute Super-Kernels:** 4-wave `BK=256` LDS-B dense kernels, `BM=32` `Q5_K` rocket `lm_head` (`2,192 GFLOP/s`) + zero-VRAM indexed `auto:65536` variant for MTP fallback, pure-FP32 `MULTI_ADD` + 3-op Qwen4 `HC_POST_GATE3` fusion (`-408` dispatches/step), and 8-slot Multi-Graph Decode Cache.
@@ -127,7 +132,8 @@ Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly 
 | Quasar v4–v6 | `32K` | Zero-Sync Hybrid MoE (`10.40 GB/s`), fused SwiGLU, `BK=256` | `51.89 -> 77.26 t/s` TG / `316 t/s` PP |
 | Quasar v7–v8 | `128K` | Sparse FA Prefill, `Vulkan0_GTT` KV, Direct Compact QSA (`8 MiB`), zero spill | `73.61 t/s` (`81K`: `47.41 t/s`) |
 | Quasar v9–v10 | `32K–256K` | Online SAM, Warm Profiles, Indexed `auto:65536` `Q5_K` rocket, Water-Filling, Adaptive SAM | `100.93 t/s` (`32K`), `44.39 t/s` (`128K` `T=0.6` agentic) |
-| **Quasar v11.1 (Current)** | **`32K–256K`** | **`Sagittarius-A` DFlash2 (`attn_mix.cur`, `df3/sam7`, `v*=0` escape), Native Vulkan `NVFP4` KV (`-18.5%` 32K KL), `4736 MiB` MoE VRAM (`128K`), `Session/Repo-SAM`** | **`55.52 t/s` (`128K` code) / `82.12 t/s` (`128K` sam) / `65.16 t/s` (`81K` filled!) / `50.09` (`T=0.0`) & `47.49–48.04 t/s` (`T=0.6` agentic)** |
+| **Quasar v11.1** | `32K–256K` | `Sagittarius-A` DFlash2 (`attn_mix.cur`, `df3/sam7`, `v*=0` escape), Native Vulkan `NVFP4` KV (`-18.5%` 32K KL), `4736 MiB` MoE VRAM (`128K`), `Session/Repo-SAM` | `55.52 t/s` (`128K` code) / `82.12 t/s` (`128K` sam) / `65.16 t/s` (`81K` filled!) / `39.69 t/s` real OpenCode (`95.49%` VRAM hits) |
+| **Quasar v12 (Current)** | **`32K–256K`** | **Zero-VRAM `Tree-GDN` + Unified `CaDDTree` (opt-in `TREE_GDN=0`), clean A-B-A validation (`0.00%` drift), `SPEC_LOSSY_TAU=0.85` Hero path validated `> 41 t/s` across ALL 5 scenarios** | **`45.12 t/s` weighted (`41.35–49.99 t/s` across ALL 5 scenarios @ `tau=0.85`, grammar 100% lossless) \| `41.73 t/s` strict lossless default** |
 
 ### 4. Real-World OpenCode Production Session Telemetry (`128K`, Up to `105K` Context)
 
@@ -140,22 +146,25 @@ Polaris Quasar v11 combines three open-weight artifacts designed to fit cleanly 
 | **MoE VRAM Hit Rate (`40,014` steps)** | `~89%` | `~91.3%` | **`95.49%`** (`40.3M / 42.2M` hits!) | **`+6.5 p.p.`** |
 | **VRAM @ `105K` Context** | `~7.54 GiB` | `7.268 GiB` | **`7.427 GiB`** (`+323 MiB` free!) | **Zero Spill** |
 
-### 5. Opt-In Relaxed Typical Acceptance Pareto Frontier (`SPEC_LOSSY_TAU`, Default `0.0` = 100% Lossless)
+### 5. V12 Interleaved A-B-A Validation (`128K`, `T=0.6`, `seed=42`, `CACHE=4736`, `NVFP4/NVFP4`, `0.00%` Warmup Drift)
 
-*Never enabled by default; strictly bypassed whenever active grammar (`json_schema` / XML `<tool_call>`) or `EOG` is active (`128K`, `T=0.6`, `seed=42`, `CACHE=4736`, `NVFP4/NVFP4`):*
+*All shipped Git/launcher defaults remain **100% lossless** (`TREE_GDN=0`, `SPEC_LOSSY_TAU=0`). `SPEC_LOSSY_TAU` is strictly bypassed whenever active grammar (`json_schema` / XML `<tool_call>`) or `EOG` is active:*
 
-| `SPEC_LOSSY_TAU` | Weighted TG | `pt_think` | `code_novel` | `sam_loop` | `sam_edit` | Quality Smoke (`math/code/json/tool`) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`0.0` (100% Lossless default)** | `48.50 t/s` | `38.74 t/s` | `34.93 t/s` | `44.70 t/s` | `91.99 t/s` | `5/5 PASS` |
-| **`0.85` (Ultra-conservative opt-in)** | **`53.16 t/s` (`+9.6%`)** | **`42.95 t/s`** | `38.84 t/s` | **`50.82 t/s`** | `92.23 t/s` | `5/5 PASS` |
-| **`0.75`** | **`53.37 t/s` (`+10.0%`)** | `42.12 t/s` | `39.94 t/s` | **`50.97 t/s`** | **`92.38 t/s`** | `5/5 PASS` |
-| **`0.65`** | **`54.51 t/s` (`+12.4%`)** | `42.89 t/s` | **`42.51 t/s` (`+21.7%`)** | `50.58 t/s` | `92.37 t/s` | `5/5 PASS` |
+| V12 Configuration (`128K`, `T=0.6`, `seed=42`) | Weighted TG | Accept % | `pt_think` | `code_novel` | `sam_loop` | `sam_edit` | `tool_call` *(100% lossless)* | Peak VRAM | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **V12 Linear Default (`TREE_GDN=0, tau=0.0`)** | **`41.73 t/s`** | `62.7%` | `37.89` | `39.24` | **`46.17`** | `41.97` | **`44.79`** | `7.209 GiB` | **Default (Lossless)** |
+| `Tree-GDN W=5` add-on (`tau=0.0`) | `40.11 t/s` | `65.0%` | `37.09` | `38.63` | `43.23` | `40.42` | `41.83` | `7.209 GiB` | Rejected (`+7%` MoE evals) |
+| `Unified CaDDTree` `W=3/4` Swap (`tau=0.0`) | `41.41 t/s` | `64.7%` | `37.93` | **`40.19` (`+2.4%`)** | `43.06` | **`43.34` (`+3.3%`)** | `44.14` | `7.209 GiB` | **Opt-In (`TREE_GDN=1`)** |
+| **V12 Linear + `SPEC_LOSSY_TAU=0.85`** | **`45.12 t/s` (`+8.1%`)** | **`68.3%`** | **`41.35`** | **`42.07`** | **`49.99`** | **`47.97`** | **`44.58`** | **`7.196 GiB`** | **All 5 Scenarios `> 41 t/s`!** |
+| `Unified CaDDTree` + `SPEC_LOSSY_TAU=0.85` | `44.67 t/s` | `69.1%` | **`41.66`** | **`42.23`** | `46.84` | **`48.05`** | `44.45` | `7.196 GiB` | Opt-In (`TREE_GDN=1`) |
+
+*(V11.1 single-pass Pareto check on `SPEC_LOSSY_TAU` also passed `5/5` math/code/json/tool smoke tests at `tau = 0.85 / 0.75 / 0.65`.)*
 
 ---
 
 ## Quality & Integrity Validation (`7/7` Gates Passed)
 
-Every default in Polaris Quasar v11 is **100% mathematically lossless** and verified across all seven integrity gates:
+Every default in Polaris Quasar v12 is **100% mathematically lossless** and verified across all seven integrity gates (`0.0000%` Δ vs v11.1 on Gates 1–3; `Tree-GDN` exact `T=0.0` bonus `da = 0.000000` & SHA256 verified):
 
 | Gate | Test Configuration | Measured Result | Verdict |
 |---|---|---:|---|
@@ -217,6 +226,12 @@ Download the three GGUF artifacts and set paths (or place them at the launcher d
 
 ### 4. Useful Runtime Overrides
 ```bash
+# Opt-in ultra-conservative relaxed acceptance (>41 t/s across ALL 5 scenarios, 45.12 t/s weighted; grammar/EOG remain 100% lossless):
+SPEC_LOSSY_TAU=0.85 ./launchers/run-qwen4-turbo-128k.sh
+
+# Opt-in zero-VRAM Tree-GDN + Unified CaDDTree (W=3/4 budget-neutral swap; boosts novel coding/edits):
+TREE_GDN=1 ./launchers/run-qwen4-turbo-128k.sh
+
 # Index an active project repository in host RAM (0 MiB VRAM) for cross-file SAM drafting:
 REPO_SAM_DIR=/path/to/your/project ./launchers/run-qwen4-turbo-128k.sh
 
@@ -231,7 +246,7 @@ SPEC_MODE=mtp ./launchers/run-qwen4-turbo-128k.sh
 
 ---
 
-## Key Environment Variables (v11)
+## Key Environment Variables (v12)
 
 | Variable | Default | Description |
 |---|---|---|
@@ -240,10 +255,11 @@ SPEC_MODE=mtp ./launchers/run-qwen4-turbo-128k.sh
 | `EMBER_DFLASH2_ATTN_TAP` | `1` | Taps `attn_mix.cur` in `qwen4exp.cpp` for Qwen4 DFlash2 (2–3× acceptance lift). |
 | `EMBER_DFLASH2_N_MAX` / `SAM_N_MAX` | `3` / `7` | Decouples DFlash2 parallel width (`3`) from SAM verbatim burst length (`7`). |
 | `EMBER_DFLASH2_COST_MODEL` / `_ESCAPE` / `_PENALTY_SYNC` / `_GRAMMAR_MASK` | `1` / `1` / `1` / `1` | RX 590 expert-union adaptive DFlash2 pruning, `v*=0` low-acceptance escape valve, target penalty sync, and active grammar masking. |
+| `TREE_GDN` / `TREE_SWAP` / `TREE_THRESH` / `TREE_MIN_ALT_P` / `TREE_SWAP_RATIO` | `0` / `1` / `0.68` / `0.18` / `1.04` | Opt-in zero-VRAM `Tree-GDN` + Unified `CaDDTree` (`W=3/4` budget-neutral swap; `0` LDS, `+0.000 GiB` VRAM). |
 | `EMBER_SESSION_SAM` / `EMBER_REPO_SAM_DIR` | `1` / unset | Compaction-proof `131K` host-RAM Session-SAM + optional `512K` cross-file Repo-SAM (`0 MiB` VRAM). |
 | `EMBER_SAM_ADAPTIVE` / `EMBER_SAM_GRAMMAR_MASK` | `1` / `1` | Adaptive SAM circuit breaker (eliminates death loops) + grammar-safe SAM filtering. |
-| `EMBER_SPEC_LOSSY_TAU` | `0` (lossless) | Opt-in experimental typical acceptance threshold (never enabled by default; never bypasses grammar). |
-| `EMBER_MOE_HYBRID_GTT` / `EMBER_MOE_WATERFILL` | `1` / `1` | Zero-Sync Disjoint VRAM + GTT Hybrid MoE (`10.40 GB/s`) + marginal-gain water-filling (`warm-profile-v11-ora.bin`). |
+| `SPEC_LOSSY_TAU` (`EMBER_SPEC_LOSSY_TAU`) | `0` (lossless) | Opt-in relaxed typical acceptance threshold (`0.85` hits `45.12 t/s` weighted / `>41 t/s` on all 5 scenarios; strictly bypassed under grammar/EOG). |
+| `EMBER_MOE_HYBRID_GTT` / `EMBER_MOE_WATERFILL` | `1` / `1` | Zero-Sync Disjoint VRAM + GTT Hybrid MoE (`10.40 GB/s`) + marginal-gain water-filling (`warm-profile-v12-ora.bin`). |
 | `EMBER_VK_FUSE_MMID_SWIGLU` / `EMBER_VK_MULTI_ADD` / `EMBER_VK_HC_POST_FUSE` | `1` / `1` / `1` | `40/40` fused MoE SwiGLU + Polaris10 `multi_add_f32` + 3-op Qwen4 `HC_POST_GATE3` fusion (`-408` dispatches/step). |
 | `EMBER_QSA_DIRECT_SPARSE` / `EMBER_VK_FA_SPARSE_PREFILL` / `EMBER_VK_KV_GTT` | `1` / `1` / per-profile | Fixed `8 MiB` compact sparse QSA + constant-time sparse FA prefill + GPU-direct GTT KV placement. |
 
@@ -255,12 +271,12 @@ SPEC_MODE=mtp ./launchers/run-qwen4-turbo-128k.sh
 polaris-quasar/
 ├── apply-and-build.sh              # Clones llama.cpp @ 0a59041a, applies patch, builds binaries + tools
 ├── patches/
-│   └── polaris-quasar.patch        # Complete unified v11 diff against ggml-org/llama.cpp@0a59041a
-├── shaders/                        # Modified & added Vulkan GLSL compute shaders (incl. NVFP4 KV & Polaris GCN)
+│   └── polaris-quasar.patch        # Complete unified v12 diff against ggml-org/llama.cpp@0a59041a
+├── shaders/                        # Modified & added Vulkan GLSL compute shaders (incl. NVFP4 KV, Tree-GDN & Polaris GCN)
 ├── launchers/
 │   ├── run-qwen4-turbo-32k.sh      # 32K peak profile (4864 MiB MoE, NVFP4 VRAM, 83.47 t/s sam)
 │   ├── run-qwen4-turbo-64k.sh      # 64K balanced profile (4352 MiB MoE, NVFP4 VRAM, 27K: 35.58 t/s)
-│   ├── run-qwen4-turbo-128k.sh     # 128K Hero OpenCode profile (v11.1: 4736 MiB MoE, NVFP4 GTT, 55.52 code / 82.12 sam / 81K: 65.16 t/s)
+│   ├── run-qwen4-turbo-128k.sh     # 128K Hero OpenCode profile (v12: 4736 MiB MoE, NVFP4 GTT, opt-in TREE_GDN / SPEC_LOSSY_TAU)
 │   ├── run-qwen4-turbo-192k.sh     # 192K extended profile (40/40 zero-sync, 4096 MiB MoE)
 │   └── run-qwen4-turbo-256k.sh     # 256K max-context profile (3840 MiB MoE, KV_GTT=8)
 ├── tools/
@@ -270,7 +286,7 @@ polaris-quasar/
 │   ├── bench-32k-suite.py          # v3 benchmark suite
 │   └── bench-v4.py                 # Automated throughput, 0.5s peak VRAM/GTT, I/O, PT-BR/agentic & SHA256 suite
 └── docs/
-    ├── QWEN4-TURBO-REPORT.md       # Full Portuguese engineering report (v3–v11, including rejected dead ends)
+    ├── QWEN4-TURBO-REPORT.md       # Full Portuguese engineering report (v3–v12, including rejected dead ends)
     └── HANDOFF-V{4..11}.md         # Version-by-version forensic audits & engineering blueprints
 ```
 

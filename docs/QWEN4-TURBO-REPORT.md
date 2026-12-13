@@ -483,3 +483,55 @@ A v11 ataca simultaneamente as duas maiores fronteiras remanescentes sobre o tet
 ### 7. Artefatos & Checkpoint Imutável v11 / v11.1
 - `~/qwen4-ember-lab/checkpoint-turbo-v11/` (`SHA256SUMS`, `qwen4-polaris-turbo-v11.patch` validado com `git apply --check` sobre `0a59041a`, 5 launchers V11.1, `warm-profile-v11-ora.bin`, `bench-v4.py`, `v11_matrix_results.json`, `v11_1_ab.json`).
 - Repositório sincronizado (`patches/polaris-quasar.patch`, `shaders/`, `launchers/`, `README.md`, `docs/QWEN4-TURBO-REPORT.md`) e publicado em `origin/main`, com `128K V11.1` (`CACHE=4736`, `ESCAPE=1`, `NVFP4`) rodando ao vivo em `:8080` (`~/qwen4-ember-lab/server-v11-128k.log`).
+
+---
+
+## Polaris Quasar v12 — Zero-VRAM Tree-GDN + Unified CaDDTree + Validação A-B-A `45.12 t/s` (`> 41 t/s` em Todos os 5 Cenários)
+
+### 1. Arquitetura Implementada (`Tree-GDN` Zero-VRAM + `Unified CaDDTree`)
+A v12 implementou do zero — com **0 bytes de LDS extra e `0.000 GiB` de VRAM extra** — a verificação especulativa em microárvore de 2 ramos sobre toda a pilha híbrida do Qwen4-35B-A3B (`GDN + Conv1D + PLE + QSA + KPool + DFlash2 ISWA + MGC`), e a submeteu a uma bateria rigorosa A-B-A intercalada (`0.00%` de drift entre `A1` e `A2`):
+
+1. **Checkpoint de Estado GDN em Registradores (`shaders/gated_delta_net.comp`, `0` LDS, `0.000 GiB` VRAM):**
+   - Salva o estado recorrente após o token raiz (`t=0`) diretamente em `s_root[ROWS_PER_LANE]` (registradores locais do thread), empacotado em 8 bits (`0xFF`) no parâmetro de dispatch sem alterar o layout de memória nem aumentar register pressure acima do orçamento sem spill da Polaris10 (`0` spills mantido!).
+   - Ao atingir `t == tree_fork_t`, restaura `s = s_root` em 1 ciclo de registrador para avaliar o ramo alternativo `B = b1`, e no commit final persiste o estado do ramo vencedor (`A` ou `B`).
+2. **Redirecionamento de Lag de Conv1D & PLE (DAG Puro):**
+   - [`shaders/ssm_conv.comp`](../shaders/ssm_conv.comp): redireciona o histórico de janela causal do ramo `B` diretamente para o lag do `root` (`t=0`).
+   - `build_ple` (`src/models/qwen4exp.cpp`): substituiu cópia in-place por `ggml_concat` DAG-puro para redirecionar o n-gram PLE lag do ramo `B` ao `root` sem risco de barreira de escrita.
+3. **Commit de KV Cache Sem Dupla Rotação RoPE & Cobertura Completa de `ctx_dft` (`ISWA`) + `KPool > 2048`:**
+   - `llama_kv_cells::pos_relabel_no_shift(i, new_pos)` (`src/llama-kv-cells.h`): re-rotula a célula do ramo `B` de `pos_root + fork_t -> pos_root + 1` sem acionar `seq_add` (eliminando assert de M-RoPE `n_pos_per_embd == 1` e risco de dupla rotação RoPE).
+   - `llama_kv_cache::tree_commit_branch` e `llama_kv_cache_iswa::tree_commit_branch`: commit atômico de `kv_base` + `kv_swa` cobrindo inclusive o drafter DFlash2 (`ctx_dft`), mais fallback seguro via `seq_rm` em `server-context.cpp`.
+   - `llama_memory_hybrid_idx::{tree_commit_branch, can_tree_fork, set_input_kpool}`: suporte nativo acima de `short_skip = 2048` (validado em `long_3k_kpool`, `pp=4443`, SHA256 100% exato).
+   - `llama-graph.{h,cpp}`: colunas de réplica separadas (`rep_cols_r` / `rep_cols_p`) + slots MGC isolados (`0..7` linear vs `8..15` tree), garantindo que o caminho linear (`TREE_GDN=0`) seja 100% intocado.
+4. **Unified Cost-Model `CaDDTree` (`W=3/4` Budget-Neutral Swap, `common/speculative.cpp`):**
+   - Dentro de `Df2CostSlot`, compara conjuntamente o custo/ganho esperado de cadeias lineares (`W=1..4`) versus microárvores de **mesmo orçamento de batch** (`1+1 @ W=3` e `2+1 @ W=4`) sobre a curva real de verificação da RX 590 — eliminando o overhead de expandir para `W=5`.
+
+### 2. Verificação Matemática & Quality Gates V12 (`0.0000%` Δ vs v11.1)
+- **Validação Tripla `T=0.0` (`--spec-type none` vs Linear vs `Tree-GDN`):**
+  - Token bônus `t=4` do `Tree-GDN`: `da = 0.000000` (bit-exato); replay do passo seguinte: `da = 0.000001`; `p_l[1]` bit-idêntico ao linear; `sam_edit` e `long_3k_kpool (pp=4443)` com hashes **SHA256 100% idênticos**.
+- **Gate 1 (`Q4_0/Q4_0`, `-c 512`, 8 chunks, `EXPDEC_MAX_N=256`):** **`4.8716 ± 0.23875`** (**`0.0000%` Δ — BIT-EXACT PASS**)
+- **Gate 2 (`Q8_0/Q4_0`, `-c 512`, 8 chunks, `EXPDEC_MAX_N=256`):** **`4.8816 ± 0.23897`** (**`0.0000%` Δ — BIT-EXACT PASS**)
+- **Gate 3 (`NVFP4/NVFP4`, `-c 8192`, 2 chunks, `-b 1024 -ub 1024`):** **`3.7571 ± 0.09035`** (**`0.0000%` Δ vs v11.1, `<= 3.7574` — PASS**)
+- **Gates 4–7:** 100% preservados (`TREE_GDN=0` não altera nenhuma instrução do caminho linear; `tool_call` com `json_schema` validado em todas as 17 corridas A-B-A).
+
+### 3. Bateria Intercalada A-B-A V12 (`128K`, `T=0.6`, `seed=42`, `CACHE=4736`, `NVFP4/NVFP4`, Warmup Padronizado `0.00%` Drift)
+
+| Configuração V12 (`128K`, `T=0.6`, `seed=42`) | Weighted TG | Accept % | Branch B Hits | `pt_think` | `code_novel` | `sam_loop` | `sam_edit` | `tool_call` *(100% lossless)* | Peak VRAM / GTT | Decisão |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **A1/A2 Linear Default (`TREE_GDN=0, tau=0`)** | **`41.73–41.80 t/s`** | `62.7%` | — | `37.89` | `39.24` | **`46.17`** | `41.97` | **`44.79`** | `7.209 / 5.359 GiB` | **Padrão Git (Lossless)** |
+| B2 `Tree-GDN W=5` add-on (`tau=0`) | `40.11 t/s` | `65.0%` | `32/173` (`18.5%`) | `37.09` | `38.63` | `43.23` | `40.42` | `41.83` | `7.209 / 5.359 GiB` | Rejeitado (`+50K` MoE evals) |
+| B3 `Tree-GDN W=5` agressivo (`tau=0`) | `39.29 t/s` | `65.3%` | `56/235` (`23.8%`) | `36.04` | `37.76` | `42.26` | `39.60` | `41.52` | `7.209 / 5.359 GiB` | Rejeitado (`+7%` compute) |
+| `DForkTree` (SAM partial alt) | — | — | `0/36` (`0.0%`) | — | — | — | — | — | — | Desativado (`EMBER_DFORK_TREE=0`) |
+| U2 `Unified CaDDTree` `W=3/4` Swap (`tau=0`) | `41.41 t/s` | `64.7%` | `17/61` (`27.9%`; U1 `38.5%`) | `37.93` | **`40.19` (`+2.4%`)** | `43.06` | **`43.34` (`+3.3%`)** | `44.14` | `7.209 / 5.359 GiB` | **Opt-In (`TREE_GDN=1`)** |
+| **C1 Linear + `SPEC_LOSSY_TAU=0.85`** | **`45.12 t/s` (`+8.1%`)** | **`68.3%`** | — | **`41.35`** | **`42.07`** | **`49.99`** | **`47.97`** | **`44.58`** | **`7.196 / 5.359 GiB`** | **Vencedor Prático (`>41 t/s` em 5/5!)** |
+| U3 `Unified CaDDTree` + `tau=0.85` | `44.67 t/s` | `69.1%` | `5/15` (`33.3%`) | **`41.66`** | **`42.23`** | `46.84` | **`48.05`** | `44.45` | `7.196 / 5.359 GiB` | Opt-In (`TREE_GDN=1`) |
+
+#### Diagnóstico Físico na RX 590 8 GB (PCIe 3.0 + MoE 256-Expert Top-8)
+- **`Tree-GDN W=5` add-on:** provou `0.000 GiB` de VRAM extra e elevou a aceitação (`62.7% -> 65.3%`, `18–24%` acertos no Ramo B), mas adicionar o 5º token ao batch acrescentou **`+50.000` avaliações de experts MoE (`+7%` compute/GTT)** e `-101` reusos de grafo MGC — custo maior que o ganho de `+2.1%` em tokens aceitos.
+- **`Unified CaDDTree` (`W=3/4` Budget-Neutral Swap):** elevou a taxa de acerto do Ramo B para **`27.9%–38.5%`** e **venceu o caminho linear em código novo (`code_novel +2.4%`) e edição (`sam_edit +3.3%`)**, porém perdeu `-3.11 t/s` em `sam_loop` ao trocar `a3` por `b1` + alternância de slots MGC -> mantido limpo e **opt-in (`TREE_GDN=0` padrão)**.
+- **`DForkTree` (SAM partial match):** `0/36` acertos (`0.0%`) -> rejeitado.
+- **`SPEC_LOSSY_TAU=0.85` no Caminho Linear Hero (gramática/EOG 100% lossless):** vencedor unânime para uso real — **`45.12 t/s` ponderado (`+8.1%`)**, rompendo **`> 41 t/s` em TODOS os 5 cenários** (`41.35` a `49.99 t/s`), com **`7.196 GiB`** de pico VRAM.
+
+### 4. Artefatos, Checkpoint Imutável v12 & Servidor ao Vivo
+- `~/qwen4-ember-lab/checkpoint-turbo-v12/` (**`9/9` arquivos verificados `OK` via `sha256sum -c SHA256SUMS`**: `qwen4-polaris-turbo-v12.patch` de `571.140` bytes validado com `git apply --check` sobre `0a59041a`, 5 launchers V12, `warm-profile-v12-ora.bin`, `bench-v4.py`, `v12_aba_results.json`).
+- **Servidor Live `:8080` (`~/qwen4-ember-lab/server-v12-128k.log`):** iniciado no modo limpo `TREE_GDN=0 SPEC_LOSSY_TAU=0.85` (`CACHE=4736`, `NVFP4/NVFP4`, `DFlash2=3/SAM=7`) — smoke test ao vivo em **`48.80 t/s`** (`acc=85/110 = 77.3%`), **`VRAM = 7.150 / 7.750 GiB`** (`+614 MiB` livres), **`GTT = 5.341 / 7.780 GiB`**.
+- Perfil do OpenCode atualizado para **`Polaris Quasar v12 (RX 590)`** e repositório sincronizado e publicado em `origin/main` (mantendo padrões Git 100% lossless: `TREE_GDN=0`, `SPEC_LOSSY_TAU=0`).
