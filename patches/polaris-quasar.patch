@@ -10287,7 +10287,7 @@ index 83c00b2..c5e4794 100644
      y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
      ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 65a1077..8d1a132 100644
+index 65a1077..b4d19cf 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -310,6 +310,15 @@ struct server_slot {
@@ -10363,7 +10363,19 @@ index 65a1077..8d1a132 100644
              SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
  
              t_last_used = ggml_time_us();
-@@ -2069,8 +2102,10 @@ private:
+@@ -854,8 +887,11 @@ struct server_slot {
+         if (ptask) {
+             res["id_task"] = ptask->id;
+             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
++            res["n_prompt_tokens_total"]     = (int32_t) ptask->n_tokens();
+             res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
+             res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
++            res["prompt_tps"]                = stats.n_prompt_tps();
++            res["prompt_ms"]                 = stats.t_prompt_ms();
+             res["params"] = ptask->params.to_json(only_metrics);
+             res["next_token"] = json::array({
+                 {
+@@ -2069,8 +2105,10 @@ private:
              // TODO: check verify if this actually works with TTS
              use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
  
@@ -10376,7 +10388,7 @@ index 65a1077..8d1a132 100644
                  llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
              } else {
                  llama_set_sampler(ctx_tgt, slot.id, nullptr);
-@@ -3876,6 +3911,9 @@ private:
+@@ -3876,6 +3914,9 @@ private:
  
                      // stale candidates: a replay never reads them, a new draft refills them
                      slot.spec_draft_q.clear();
@@ -10386,7 +10398,7 @@ index 65a1077..8d1a132 100644
  
                      if (!slot.spec_draft.empty()) {
                          // we have a previous (partial) draft to reuse
-@@ -3899,15 +3937,21 @@ private:
+@@ -3899,15 +3940,21 @@ private:
                          const bool spec_reject = slot.use_spec_rejection();
  
                          common_speculative_get_draft_params(spec.get(), slot.id) = {
@@ -10417,7 +10429,7 @@ index 65a1077..8d1a132 100644
                          };
  
                          drafting.push_back(&slot);
-@@ -3926,6 +3970,11 @@ private:
+@@ -3926,6 +3973,11 @@ private:
          // make checkpoints if needed
          iterate(drafting, [&](server_slot & slot) {
              auto & draft = slot.spec_draft;
@@ -10429,7 +10441,7 @@ index 65a1077..8d1a132 100644
              auto & ckpt  = slot.spec_ckpt;
  
              slot.stats.n_draft_tokens += draft.size();
-@@ -4675,9 +4724,25 @@ private:
+@@ -4675,9 +4727,25 @@ private:
  
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
@@ -10455,7 +10467,7 @@ index 65a1077..8d1a132 100644
              if (ret == 0 && has_output) {
                  llama_synchronize(ctx_tgt);
              }
-@@ -4742,7 +4807,13 @@ private:
+@@ -4742,7 +4810,13 @@ private:
          if (spec) {
              bool ok = true;
              queue_tasks.yield_to_queue([&]() {
@@ -10469,7 +10481,7 @@ index 65a1077..8d1a132 100644
              });
  
              if (!ok) {
-@@ -4866,6 +4937,13 @@ private:
+@@ -4866,6 +4940,13 @@ private:
              slot.i_batch = -1;
  
              common_sampler_accept(slot.smpl.get(), id, true);
@@ -10483,7 +10495,7 @@ index 65a1077..8d1a132 100644
  
              // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
              const int64_t t_now = ggml_time_us();
-@@ -4916,11 +4994,19 @@ private:
+@@ -4916,11 +4997,19 @@ private:
              // batch indices of the draft tokens, used to get the token probabilities below
              auto spec_i_batch = std::move(slot.spec_i_batch);
  
@@ -10504,7 +10516,7 @@ index 65a1077..8d1a132 100644
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                  const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
  
-@@ -4937,11 +5023,28 @@ private:
+@@ -4937,11 +5026,28 @@ private:
                      accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                  } else if (use_rejection) {
                      accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
@@ -10533,7 +10545,7 @@ index 65a1077..8d1a132 100644
  
                  const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
  
-@@ -5013,12 +5116,22 @@ private:
+@@ -5013,12 +5119,22 @@ private:
  
              // add accepted tokens to the prompt
              slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
@@ -10557,7 +10569,7 @@ index 65a1077..8d1a132 100644
  
              for (size_t i = 0; i < ids.size(); ++i) {
                  completion_token_output result;
-@@ -5029,7 +5142,8 @@ private:
+@@ -5029,7 +5145,8 @@ private:
  
                  // post_sampling_probs is not supported with speculative decoding
                  if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
