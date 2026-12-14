@@ -59,6 +59,7 @@ MULTI_GRAPH_CACHE="${MULTI_GRAPH_CACHE:-1}"
 MOE_WATERFILL="${MOE_WATERFILL:-1}"
 MULTI_ADD="${MULTI_ADD:-1}"
 HC_POST_FUSE="${HC_POST_FUSE:-1}"
+TEMP="${TEMP:-0.6}"
 PRESENCE_PENALTY="${PRESENCE_PENALTY:-0.35}"
 REPEAT_LAST_N="${REPEAT_LAST_N:-256}"
 REASONING_BUDGET="${REASONING_BUDGET:--1}"
@@ -249,7 +250,7 @@ if [[ "$REASONING_BUDGET" != "-1" ]]; then
 fi
 
 echo "Starting Qwen4-35B-A3B Polaris Quasar v12 (256K) on http://$HOST:$PORT"
-echo "  model=$(basename "$MODEL") | vision=$VISION_STATUS | spec=$SPEC_MODE(df=$DFLASH2_N_MAX/sam=$SAM_N_MAX/$DFLASH2_SAMPLING) | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | session_sam=$SESSION_SAM | repo_sam=${REPO_SAM_DIR:-off} | tau=$SPEC_LOSSY_TAU | tree=$TREE_GDN | pp=$PRESENCE_PENALTY/$REPEAT_LAST_N"
+echo "  model=$(basename "$MODEL") | vision=$VISION_STATUS | spec=$SPEC_MODE(df=$DFLASH2_N_MAX/sam=$SAM_N_MAX/$DFLASH2_SAMPLING) | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | session_sam=$SESSION_SAM | repo_sam=${REPO_SAM_DIR:-off} | tau=$SPEC_LOSSY_TAU | tree=$TREE_GDN | temp=$TEMP | pp=$PRESENCE_PENALTY/$REPEAT_LAST_N"
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \
@@ -269,6 +270,7 @@ exec "$BIN_DIR/llama-server" \
     --poll 100 \
     --cache-ram "$CACHE_RAM" \
     "${SPEC_ARGS[@]}" \
+    --temp "$TEMP" \
     --presence-penalty "$PRESENCE_PENALTY" \
     --repeat-last-n "$REPEAT_LAST_N" \
     --jinja \
