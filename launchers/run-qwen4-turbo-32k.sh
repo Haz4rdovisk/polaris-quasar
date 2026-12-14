@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B Polaris Quasar v11 Launcher (32K) — Quantum Singularity
-# Default: Ora-2.6bpw + Q8_0 Vision (0 MiB VRAM CPU) + Sagittarius-A DFlash2 MXFP4 (n_max=3) + SAM (n_max=7, Session-SAM) + Native Vulkan NVFP4 KV
+# Default: Ora-2.6bpw + Q8_0 Vision (0 MiB VRAM CPU) + OceanZ DFlash2 MXFP4 (n_max=3) + SAM (n_max=7, Session-SAM) + Native Vulkan NVFP4 KV
 # Overrides: MODEL, PLE, MMPROJ, VISION=1|0, MMPROJ_OFFLOAD=0|1, IMAGE_MIN_TOKENS (default 1024), DRAFT_MODEL, SPEC_MODE=dflash2|mtp, KV_MODE=nvfp4|q4_0, KV_QUALITY=0|1,
 #   DFLASH2_N_MAX (default 3), SAM_N_MAX (default 7), DFLASH2_SAMPLING=greedy|probabilistic,
 #   DFLASH2_TEMP_SCALE (default 1.00), DFLASH2_COST_MODEL (default 1), DFLASH2_VOCAB_MAP (default 0),
@@ -17,7 +17,7 @@ VISION="${VISION:-1}"
 MMPROJ_OFFLOAD="${MMPROJ_OFFLOAD:-0}"
 IMAGE_MIN_TOKENS="${IMAGE_MIN_TOKENS:-1024}"
 PLE="${PLE:-/mnt/windows-d/qwen4-ember-models/ISTA-IQ3_XXS/ngram/Qwen4-35B-A3B-ngram-Q4_0.gguf}"
-DRAFT_MODEL="${DRAFT_MODEL:-/mnt/windows-d/qwen4-ember-models/sagittarius-a/Qwen4-35B-A3B-DFlash2-MXFP4.gguf}"
+DRAFT_MODEL="${DRAFT_MODEL:-/mnt/windows-d/qwen4-ember-models/dflash2-arena/oceanz-DFlash2-MXFP4.gguf}"
 WARM_PROFILE="${WARM_PROFILE:-$ROOT/warm-profile-v11-ora.bin}"
 
 HOST="${HOST:-0.0.0.0}"
