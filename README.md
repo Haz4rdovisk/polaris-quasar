@@ -22,15 +22,16 @@ Out of the box, a 35B MoE model with `128K–256K` context exceeds 8 GB VRAM, st
 
 ## Models & Artifacts Used
 
-Polaris Quasar v12 combines three open-weight artifacts designed to fit cleanly inside **8 GB VRAM + 16 GB Host RAM**:
+Polaris Quasar v12 combines four open-weight artifacts designed to fit cleanly inside **8 GB VRAM + 16 GB Host RAM**:
 
 | Component | Artifact | Size | Placement | Purpose |
 |---|---|---:|---|---|
-| **Base Target Model** | [`Qwen4-35B-A3B-Ora-2.6bpw`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) (`00001/00002.gguf`) | `~12.0 GB` (`9,000 MiB` MoE+dense) | Disjoint **VRAM + GTT** (`40/40` zero-sync) | Main 35B-A3B MoE model (`Q5_K` `lm_head`, mixed `IQ1_M`/`IQ2_*`/`IQ3_*` experts, `token_embd` on CPU) |
-| **Per-Layer Embeddings (PLE)** | `Qwen4-35B-A3B-ngram-Q4_0.gguf` (quantized from BF16 `38.15 GiB`) | `10.73 GiB` | Host RAM (mmap / CPU lookup) | Qwen4 n-gram PLE table with `0 MiB` VRAM footprint (`Δ PPL = +0.12%` vs BF16) |
+| **Official Target Model (Swift-Ora 2.6bpw)** | [`Swift-Qwen4-35B-A3B-Ora-2.6bpw-GSQ-IQ2_S-direct`](docs/OPERATION-SWIFT-ORA.md) (surgical 100-tensor Swift GSQ-RCO attention transplant onto `Ora-2.6bpw`, `811/811` Ora tensors bit-exact) | `11.94 GB` (`+68 MiB` vs Ora) | Disjoint **VRAM + GTT** (`40/40` zero-sync) | Main 35B-A3B MoE model: **`-50.3%` `<think>` tokens**, **`1.61×` faster wall-clock**, **`+3.76 p.p.` DFlash2 acceptance (`72.65%`)**, **`-1.48%` lower Gate 1 PPL**, `3.7554` 8K NVFP4 PPL |
+| **Multimodal Vision Encoder (`0 MiB` VRAM)** | [`mmproj-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF) (`qwen3vl_merger`, `224 F32` bit-exact + `27 F16` `ffn_down` + `83 Q8_0`) | `614 MB` (`586 MiB`) | **Host CPU (`--no-mmproj-offload`)** | Full multimodal OCR/diagram vision with **`+0.000 GiB` VRAM overhead** (`8.8–10.0s` total encode+reply @ `47–50 t/s` TG) |
+| **Per-Layer Embeddings (PLE)** | `Qwen4-35B-A3B-ngram-Q4_0.gguf` (bit-exact equivalent across Base, Ora & Swift) | `10.73 GiB` | Host RAM (mmap / CPU lookup) | Qwen4 n-gram PLE table with `0 MiB` VRAM footprint (`Δ PPL = +0.12%` vs BF16) |
 | **Parallel Speculative Drafter** | [`Betelgeuse-AI/sagittarius-a`](https://huggingface.co/Betelgeuse-AI/sagittarius-a) (`Qwen4-35B-A3B-DFlash2-MXFP4.gguf`) | `210.3 MiB` (+ `10 MiB` SWA-2048 KV) | **100% GPU VRAM** | 5-block parallel DFlash2 MXFP4 drafter; replaces `blk.40` (`474.7 MiB`) and frees **`+483 MiB` VRAM** |
 
-> **Fallback mode:** If `Qwen4-35B-A3B-DFlash2-MXFP4.gguf` is not present (or when running `SPEC_MODE=mtp`), all launchers automatically fall back to Qwen4's native 1-layer `blk.40` MTP drafter with our zero-VRAM indexed `Q5_K` draft vocab (`auto:65536`).
+> **Rollback / Fallback:** Base `Ora-2.6bpw` and `warm-profile-v11-ora.bin` remain untouched (override with `MODEL=... WARM_PROFILE=...`). Disable vision anytime with `VISION=0`, or fall back to `blk.40` MTP with `SPEC_MODE=mtp`. See [`docs/OPERATION-SWIFT-ORA.md`](docs/OPERATION-SWIFT-ORA.md) for the full forensic audit, surgical transplant scripts, and RX 590 A/B benchmarks.
 
 ---
 
@@ -280,12 +281,16 @@ polaris-quasar/
 │   ├── run-qwen4-turbo-192k.sh     # 192K extended profile (40/40 zero-sync, 4096 MiB MoE)
 │   └── run-qwen4-turbo-256k.sh     # 256K max-context profile (3840 MiB MoE, KV_GTT=8)
 ├── tools/
-│   ├── gguf-surgical-quant.cpp     # Streaming C++/OpenMP selective GGUF tensor requantizer
-│   └── build-surgical-quant.sh     # Standalone build script for gguf-surgical-quant
+│   ├── gguf-surgical-quant.cpp     # Streaming C++/OpenMP GGUF tensor requantizer & donor transplanter (SHA-256 verify)
+│   ├── build-surgical-quant.sh     # Standalone build script for gguf-surgical-quant
+│   ├── fetch-swift-donor.py        # Pure-stdlib HTTP Range selective fetcher for the 100 Swift attention tensors
+│   └── build-swift-ora.sh          # One-command Swift-Ora 2.6bpw surgical build & 911-tensor SHA-256 verifier
 ├── benchmarks/
 │   ├── bench-32k-suite.py          # v3 benchmark suite
-│   └── bench-v4.py                 # Automated throughput, 0.5s peak VRAM/GTT, I/O, PT-BR/agentic & SHA256 suite
+│   ├── bench-v4.py                 # Automated throughput, 0.5s peak VRAM/GTT, I/O, PT-BR/agentic & SHA256 suite
+│   └── bench-swift-ora.py          # Head-to-head Ora vs Swift-Ora lossless validation & agentic/DFlash2 harness
 └── docs/
+    ├── OPERATION-SWIFT-ORA.md      # Swift-Ora 2.6bpw forensic audit, surgical build, warm profile & Q8_0 vision report
     ├── QWEN4-TURBO-REPORT.md       # Full Portuguese engineering report (v3–v12, including rejected dead ends)
     └── HANDOFF-V{4..11}.md         # Version-by-version forensic audits & engineering blueprints
 ```

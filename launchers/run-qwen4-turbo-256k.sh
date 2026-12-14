@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B Polaris Quasar v11 Launcher (256K) — Quantum Singularity
-# Default: Ora-2.6bpw + Sagittarius-A DFlash2 MXFP4 (n_max=3) + SAM (n_max=7, Session-SAM) + Native Vulkan NVFP4 KV
-# Overrides: MODEL, PLE, DRAFT_MODEL, SPEC_MODE=dflash2|mtp, KV_MODE=nvfp4|q4_0, KV_QUALITY=0|1,
+# Default: Swift-Ora-2.6bpw + Q8_0 Vision (0 MiB VRAM CPU) + Sagittarius-A DFlash2 MXFP4 (n_max=3) + SAM (n_max=7, Session-SAM) + Native Vulkan NVFP4 KV
+# Overrides: MODEL, PLE, MMPROJ, VISION=1|0, MMPROJ_OFFLOAD=0|1, DRAFT_MODEL, SPEC_MODE=dflash2|mtp, KV_MODE=nvfp4|q4_0, KV_QUALITY=0|1,
 #   DFLASH2_N_MAX (default 3), SAM_N_MAX (default 7), DFLASH2_SAMPLING=greedy|probabilistic,
 #   DFLASH2_TEMP_SCALE (default 1.00), DFLASH2_COST_MODEL (default 1), DFLASH2_VOCAB_MAP (default 0),
 #   SAM_DRAFT (default 1), SAM_ADAPTIVE (default 1), SESSION_SAM (default 1), REPO_SAM_DIR (default ""),
@@ -11,10 +11,13 @@ set -euo pipefail
 
 ROOT="${ROOT:-$HOME/qwen4-ember-lab}"
 BIN_DIR="${BIN_DIR:-$ROOT/llama.cpp/build/bin}"
-MODEL="${MODEL:-/mnt/windows-d/qwen4-ember-models/Ora-2.6bpw/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf}"
+MODEL="${MODEL:-/mnt/windows-d/qwen4-ember-models/Swift-Ora-2.6bpw-exp/Swift-Qwen4-35B-A3B-Ora-2.6bpw-GSQ-IQ2_S-direct-00001-of-00002.gguf}"
+MMPROJ="${MMPROJ:-/mnt/windows-d/qwen4-ember-models/Swift-Ora-2.6bpw-exp/mmproj-Qwen4-35B-A3B-Q8_0.gguf}"
+VISION="${VISION:-1}"
+MMPROJ_OFFLOAD="${MMPROJ_OFFLOAD:-0}"
 PLE="${PLE:-/mnt/windows-d/qwen4-ember-models/ISTA-IQ3_XXS/ngram/Qwen4-35B-A3B-ngram-Q4_0.gguf}"
 DRAFT_MODEL="${DRAFT_MODEL:-/mnt/windows-d/qwen4-ember-models/sagittarius-a/Qwen4-35B-A3B-DFlash2-MXFP4.gguf}"
-WARM_PROFILE="${WARM_PROFILE:-$ROOT/warm-profile-v11-ora.bin}"
+WARM_PROFILE="${WARM_PROFILE:-$ROOT/warm-profile-v12-swift-ora.bin}"
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8080}"
@@ -83,17 +86,17 @@ fi
 if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-3456}"
+    CACHE_MIB="${CACHE_MIB:-3392}"
     GTT_MIB="${GTT_MIB:-4200}"
 elif [[ "$KV_MODE" == "q4_0" ]]; then
     CTK="q4_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-3840}"
+    CACHE_MIB="${CACHE_MIB:-3776}"
     GTT_MIB="${GTT_MIB:-4200}"
 else
     CTK="nvfp4"
     CTV="nvfp4"
-    CACHE_MIB="${CACHE_MIB:-3840}"
+    CACHE_MIB="${CACHE_MIB:-3776}"
     GTT_MIB="${GTT_MIB:-4200}"
 fi
 
@@ -215,6 +218,18 @@ else
 fi
 
 EXTRA_CMD=()
+VISION_STATUS="off"
+if [[ "$VISION" == "1" && -r "$MMPROJ" ]]; then
+    EXTRA_CMD+=(--mmproj "$MMPROJ")
+    if [[ "$MMPROJ_OFFLOAD" == "0" ]]; then
+        EXTRA_CMD+=(--no-mmproj-offload)
+        VISION_STATUS="q8_0(cpu/0VRAM)"
+    else
+        VISION_STATUS="q8_0(gpu)"
+    fi
+elif [[ "$VISION" == "1" ]]; then
+    echo "WARN: Vision mmproj missing ($MMPROJ), starting text-only" >&2
+fi
 if [[ "$BACKEND_SAMPLING" == "1" ]]; then
     EXTRA_CMD+=(--backend-sampling)
 fi
@@ -223,7 +238,7 @@ if [[ "$REASONING_BUDGET" != "-1" ]]; then
 fi
 
 echo "Starting Qwen4-35B-A3B Polaris Quasar v12 (256K) on http://$HOST:$PORT"
-echo "  model=$(basename "$MODEL") | spec=$SPEC_MODE(df=$DFLASH2_N_MAX/sam=$SAM_N_MAX/$DFLASH2_SAMPLING) | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | session_sam=$SESSION_SAM | repo_sam=${REPO_SAM_DIR:-off} | tau=$SPEC_LOSSY_TAU | tree=$TREE_GDN | pp=$PRESENCE_PENALTY/$REPEAT_LAST_N"
+echo "  model=$(basename "$MODEL") | vision=$VISION_STATUS | spec=$SPEC_MODE(df=$DFLASH2_N_MAX/sam=$SAM_N_MAX/$DFLASH2_SAMPLING) | ctx=$CTX | kv=$CTK/$CTV (kv_gtt=$KV_GTT) | moe_cache=${CACHE_MIB}MiB | gtt=${GTT_MIB}MiB | cache_ram=${CACHE_RAM}MiB | session_sam=$SESSION_SAM | repo_sam=${REPO_SAM_DIR:-off} | tau=$SPEC_LOSSY_TAU | tree=$TREE_GDN | pp=$PRESENCE_PENALTY/$REPEAT_LAST_N"
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \
