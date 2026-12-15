@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B Polaris Quasar v11 Launcher (128K) — Quantum Singularity
-# Default: Ora-2.6bpw + Q8_0 Vision (0 MiB VRAM CPU) + OceanZ DFlash2 MXFP4 (n_max=3) + SAM (n_max=7, Session-SAM) + Native Vulkan NVFP4 KV
+# Qwen4-35B-A3B Polaris Quasar v12 Launcher (128K) — Ora-3.5bpw-OPT 40/40 Zero-Sync
+# Default: Ora-3.5bpw-OPT (99.6% BF16, 40/40 Zero-Sync w/ 9.5G GTT) + Q8_0 Vision (0 MiB VRAM CPU) + OceanZ DFlash2 MXFP4 (n_max=3, Tree-GDN=1) + SAM (n_max=7, burst=7) + Native Vulkan NVFP4 KV
 # Overrides: MODEL, PLE, MMPROJ, VISION=1|0, MMPROJ_OFFLOAD=0|1, IMAGE_MIN_TOKENS (default 1024), DRAFT_MODEL, SPEC_MODE=dflash2|mtp, KV_MODE=nvfp4|q4_0, KV_QUALITY=0|1,
 #   DFLASH2_N_MAX (default 3), SAM_N_MAX (default 7), DFLASH2_SAMPLING=greedy|probabilistic,
 #   DFLASH2_TEMP_SCALE (default 1.00), DFLASH2_COST_MODEL (default 1), DFLASH2_VOCAB_MAP (default 0),
@@ -11,14 +11,14 @@ set -euo pipefail
 
 ROOT="${ROOT:-$HOME/qwen4-ember-lab}"
 BIN_DIR="${BIN_DIR:-$ROOT/llama.cpp/build/bin}"
-MODEL="${MODEL:-/mnt/windows-d/qwen4-ember-models/Ora-2.6bpw/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf}"
+MODEL="${MODEL:-/mnt/windows-d/qwen4-ember-models/Ora-3.5bpw-OPT/Qwen4-35B-A3B-Ora-3.5bpw-OPT-00001-of-00002.gguf}"
 MMPROJ="${MMPROJ:-/mnt/windows-d/qwen4-ember-models/Swift-Ora-2.6bpw-exp/mmproj-Qwen4-35B-A3B-Q8_0.gguf}"
 VISION="${VISION:-1}"
 MMPROJ_OFFLOAD="${MMPROJ_OFFLOAD:-0}"
 IMAGE_MIN_TOKENS="${IMAGE_MIN_TOKENS:-1024}"
 PLE="${PLE:-/mnt/windows-d/qwen4-ember-models/ISTA-IQ3_XXS/ngram/Qwen4-35B-A3B-ngram-Q4_0.gguf}"
 DRAFT_MODEL="${DRAFT_MODEL:-/mnt/windows-d/qwen4-ember-models/dflash2-arena/oceanz-DFlash2-MXFP4.gguf}"
-WARM_PROFILE="${WARM_PROFILE:-$ROOT/warm-profile-v11-ora.bin}"
+WARM_PROFILE="${WARM_PROFILE:-$ROOT/warm-profile-v12-ora35.bin}"
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8080}"
@@ -45,11 +45,11 @@ SAM_DRAFT="${SAM_DRAFT:-1}"
 SAM_ADAPTIVE="${SAM_ADAPTIVE:-1}"
 SESSION_SAM="${SESSION_SAM:-1}"
 SAM_GRAMMAR_MASK="${SAM_GRAMMAR_MASK:-1}"
-SAM_BURST_N="${SAM_BURST_N:-0}"
+SAM_BURST_N="${SAM_BURST_N:-7}"
 REPO_SAM_DIR="${REPO_SAM_DIR:-}"
 REPO_SAM_MAX_TOK="${REPO_SAM_MAX_TOK:-524288}"
 SPEC_LOSSY_TAU="${SPEC_LOSSY_TAU:-0.85}"
-TREE_GDN="${TREE_GDN:-0}"
+TREE_GDN="${TREE_GDN:-1}"
 TREE_THRESH="${TREE_THRESH:-0.68}"
 TREE_MIN_ALT_P="${TREE_MIN_ALT_P:-0.18}"
 TREE_SWAP="${TREE_SWAP:-1}"
@@ -80,7 +80,7 @@ EXPDEC_MAX_N="${EXPDEC_MAX_N:-512}"
 SPARSE_PREFILL="${SPARSE_PREFILL:-1}"
 if [[ -z "${CACHE_RAM:-}" ]]; then
     if [[ "$VISION" == "1" && "$MMPROJ_OFFLOAD" == "0" ]]; then
-        CACHE_RAM="2048"
+        CACHE_RAM="1536"
     else
         CACHE_RAM="4096"
     fi
@@ -95,17 +95,17 @@ if [[ "$KV_QUALITY" == "1" ]]; then
     CTK="q8_0"
     CTV="q4_0"
     CACHE_MIB="${CACHE_MIB:-4288}"
-    GTT_MIB="${GTT_MIB:-4600}"
+    GTT_MIB="${GTT_MIB:-7296}"
 elif [[ "$KV_MODE" == "q4_0" ]]; then
     CTK="q4_0"
     CTV="q4_0"
-    CACHE_MIB="${CACHE_MIB:-4736}"
-    GTT_MIB="${GTT_MIB:-4600}"
+    CACHE_MIB="${CACHE_MIB:-4672}"
+    GTT_MIB="${GTT_MIB:-6912}"
 else
     CTK="nvfp4"
     CTV="nvfp4"
-    CACHE_MIB="${CACHE_MIB:-4736}"
-    GTT_MIB="${GTT_MIB:-4600}"
+    CACHE_MIB="${CACHE_MIB:-4672}"
+    GTT_MIB="${GTT_MIB:-6912}"
 fi
 
 if [[ "$SPEC_MODE" == "mtp" && -z "${CACHE_MIB_OVERRIDE:-}" ]]; then

@@ -53,6 +53,9 @@ status() {
   if [[ -r "$CPU_BASE/cpu0/cpufreq/energy_performance_preference" ]]; then
     printf 'epp='; cat "$CPU_BASE/cpu0/cpufreq/energy_performance_preference"
   fi
+  if [[ -r /proc/sys/vm/swappiness ]]; then
+    printf 'vm_swappiness='; cat /proc/sys/vm/swappiness
+  fi
 }
 
 case "${1:-status}" in
@@ -64,6 +67,7 @@ case "${1:-status}" in
     }
     set_governor performance
     set_epp performance
+    printf '10\n' > /proc/sys/vm/swappiness
     printf 'manual\n' > "$LEVEL"
     printf '2\n' > "$MCLK"
     grep -Eq '^2:[[:space:]]+2000Mhz[[:space:]]+\*' "$MCLK" || {
@@ -78,7 +82,11 @@ case "${1:-status}" in
       echo "Failed to set EPP performance" >&2
       exit 1
     }
-    echo 'Tiel performance policy ON: governor=performance; EPP=performance; MCLK=2000 MHz official VBIOS state.'
+    [[ "$(cat /proc/sys/vm/swappiness)" == 10 ]] || {
+      echo "Failed to set vm.swappiness=10" >&2
+      exit 1
+    }
+    echo 'Tiel performance policy ON: governor=performance; EPP=performance; MCLK=2000 MHz official VBIOS state; vm.swappiness=10.'
     status
     ;;
   off)
