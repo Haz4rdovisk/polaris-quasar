@@ -1,0 +1,69 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "polaris-quasar/qwen4-35b-a3b",
+  "instructions": [
+    "~/.config/opencode/polaris-quasar-efficiency.md"
+  ],
+  "tool_output": {
+    "max_lines": 250,
+    "max_bytes": 12288
+  },
+  "compaction": {
+    "auto": true,
+    "keep": {
+      "tokens": 12000
+    },
+    "buffer": 32768
+  },
+  "mcp": {
+    "servers": {
+      "codebase-memory": {
+        "type": "local",
+        "codemode": false,
+        "command": [
+          "codebase-memory-mcp",
+          "--ui=false"
+        ],
+        "timeout": {
+          "startup": 15000,
+          "catalog": 15000,
+          "execution": 60000
+        }
+      }
+    }
+  },
+  "provider": {
+    "polaris-quasar": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Polaris Quasar v12 (RX 590)",
+      "options": {
+        "baseURL": "http://<POLARIS_SERVER_IP>:8080/v1",
+        "apiKey": "polaris-quasar-local"
+      },
+      "models": {
+        "qwen4-35b-a3b": {
+          "name": "Qwen4-35B-A3B Polaris Quasar v12 (128K · DFlash2 + NVFP4)",
+          "reasoning": true,
+          "limit": {
+            "context": 131072,
+            "output": 8192
+          },
+          "variants": {
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
+          }
+        }
+      }
+    }
+  }
+}

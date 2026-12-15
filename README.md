@@ -300,9 +300,16 @@ polaris-quasar/
 │   ├── run-qwen4-turbo-128k.sh     # 128K Hero OpenCode profile (v12: 4736 MiB MoE, NVFP4 GTT, opt-in TREE_GDN / SPEC_LOSSY_TAU)
 │   ├── run-qwen4-turbo-192k.sh     # 192K extended profile (40/40 zero-sync, 4096 MiB MoE)
 │   └── run-qwen4-turbo-256k.sh     # 256K max-context profile (3840 MiB MoE, KV_GTT=8)
+├── profiles/
+│   └── warm-profile-v11-ora.bin    # 420K-step Ora-2.6bpw MoE routing warm profile (42 KiB; instant 96.4% VRAM hit rate)
+├── configs/
+│   └── opencode/
+│       ├── opencode.example.json   # Client OpenCode config (128K context, compaction, tool caps, variants, codebase-memory MCP)
+│       └── polaris-quasar-efficiency.md # Context-efficiency protocol for local RX 590 prefill budgets
 ├── tools/
 │   ├── gguf-surgical-quant.cpp     # Streaming C++/OpenMP GGUF tensor requantizer & donor transplanter (SHA-256 verify)
 │   ├── build-surgical-quant.sh     # Standalone build script for gguf-surgical-quant
+│   ├── build-dflash2-mxfp4.py      # Pure-stdlib HF DFlash2 BF16 -> 211 MiB MXFP4 GGUF converter (OceanZ / Dari-AI / etc.)
 │   ├── fetch-swift-donor.py        # Pure-stdlib HTTP Range selective fetcher for the 100 Swift attention tensors
 │   └── build-swift-ora.sh          # One-command Swift-Ora 2.6bpw surgical build & 911-tensor SHA-256 verifier
 ├── benchmarks/
