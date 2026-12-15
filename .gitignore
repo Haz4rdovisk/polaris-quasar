@@ -9,3 +9,4 @@ checkpoint-*/
 __pycache__/
 *.pyc
 .DS_Store
+!profiles/warm-profile-v11-ora.bin
