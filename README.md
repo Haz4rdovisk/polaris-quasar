@@ -303,6 +303,9 @@ polaris-quasar/
 ├── profiles/
 │   └── warm-profile-v11-ora.bin    # 420K-step Ora-2.6bpw MoE routing warm profile (42 KiB; instant 96.4% VRAM hit rate)
 ├── configs/
+│   ├── cachyos/
+│   │   ├── tiel-agentic-perf       # CachyOS RX 590 MCLK=2000MHz + CPU governor/EPP=performance script
+│   │   └── README.md               # Verified CachyOS / Mesa RADV 26.2.1 / sudoers setup guide
 │   └── opencode/
 │       ├── opencode.example.json   # Client OpenCode config (128K context, compaction, tool caps, variants, codebase-memory MCP)
 │       └── polaris-quasar-efficiency.md # Context-efficiency protocol for local RX 590 prefill budgets

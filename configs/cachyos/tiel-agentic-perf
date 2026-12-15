@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+find_amd_dev() {
+  local d drv
+  for d in /sys/class/drm/card[0-9]*/device; do
+    [[ -e "$d/pp_dpm_mclk" && -e "$d/power_dpm_force_performance_level" ]] || continue
+    drv=$(basename "$(readlink -f "$d/driver" 2>/dev/null || true)")
+    [[ "$drv" == amdgpu ]] || continue
+    printf '%s\n' "$d"
+    return 0
+  done
+  echo "No AMDGPU DRM device with DPM controls found" >&2
+  return 1
+}
+
+AMD_DEV=$(find_amd_dev)
+MCLK="$AMD_DEV/pp_dpm_mclk"
+LEVEL="$AMD_DEV/power_dpm_force_performance_level"
+CPU_BASE=/sys/devices/system/cpu
+
+set_governor() {
+  local value=$1 f found=0
+  for f in "$CPU_BASE"/cpu[0-9]*/cpufreq/scaling_governor; do
+    [[ -e "$f" ]] || continue
+    printf '%s\n' "$value" > "$f"
+    found=1
+  done
+  [[ $found -eq 1 ]] || { echo "No CPU governor controls found" >&2; return 1; }
+}
+
+set_epp() {
+  local value=$1 f found=0
+  for f in "$CPU_BASE"/cpu[0-9]*/cpufreq/energy_performance_preference; do
+    [[ -e "$f" ]] || continue
+    printf '%s\n' "$value" > "$f"
+    found=1
+  done
+  [[ $found -eq 1 ]] || { echo "No CPU EPP controls found" >&2; return 1; }
+}
+
+status() {
+  echo "amdgpu_device=$AMD_DEV"
+  printf 'dpm_level='; cat "$LEVEL"
+  echo 'sclk:'; cat "$AMD_DEV/pp_dpm_sclk"
+  echo 'mclk:'; cat "$MCLK"
+  if [[ -r "$CPU_BASE/cpu0/cpufreq/scaling_driver" ]]; then
+    printf 'cpu_driver='; cat "$CPU_BASE/cpu0/cpufreq/scaling_driver"
+  fi
+  if [[ -r "$CPU_BASE/cpu0/cpufreq/scaling_governor" ]]; then
+    printf 'governor='; cat "$CPU_BASE/cpu0/cpufreq/scaling_governor"
+  fi
+  if [[ -r "$CPU_BASE/cpu0/cpufreq/energy_performance_preference" ]]; then
+    printf 'epp='; cat "$CPU_BASE/cpu0/cpufreq/energy_performance_preference"
+  fi
+}
+
+case "${1:-status}" in
+  on)
+    [[ $(id -u) -eq 0 ]] || { echo 'root required' >&2; exit 1; }
+    grep -Eq '^2:[[:space:]]+2000Mhz' "$MCLK" || {
+      echo "Refusing: expected official MCLK state 2 = 2000 MHz not present" >&2
+      exit 1
+    }
+    set_governor performance
+    set_epp performance
+    printf 'manual\n' > "$LEVEL"
+    printf '2\n' > "$MCLK"
+    grep -Eq '^2:[[:space:]]+2000Mhz[[:space:]]+\*' "$MCLK" || {
+      echo "Failed to pin MCLK state 2" >&2
+      exit 1
+    }
+    [[ "$(cat "$CPU_BASE/cpu0/cpufreq/scaling_governor")" == performance ]] || {
+      echo "Failed to set governor performance" >&2
+      exit 1
+    }
+    [[ "$(cat "$CPU_BASE/cpu0/cpufreq/energy_performance_preference")" == performance ]] || {
+      echo "Failed to set EPP performance" >&2
+      exit 1
+    }
+    echo 'Tiel performance policy ON: governor=performance; EPP=performance; MCLK=2000 MHz official VBIOS state.'
+    status
+    ;;
+  off)
+    [[ $(id -u) -eq 0 ]] || { echo 'root required' >&2; exit 1; }
+    # CPU governor/EPP=performance are now the permanent Tiel baseline.
+    # On stop, only release the GPU memory-clock pin.
+    printf 'manual\n' > "$LEVEL"
+    printf '0 1 2\n' > "$MCLK"
+    printf 'auto\n' > "$LEVEL"
+    echo 'Tiel GPU policy OFF: MCLK auto; CPU governor/EPP remain performance by baseline policy.'
+    status
+    ;;
+  status)
+    status
+    ;;
+  *)
+    echo 'usage: tiel-agentic-perf on|off|status' >&2
+    exit 2
+    ;;
+esac
