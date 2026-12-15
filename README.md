@@ -1,6 +1,6 @@
 # Polaris Quasar v12
 
-> **High-throughput, long-context (`32K–256K`) Vulkan inference stack for Qwen4-35B-A3B MoE on legacy 8 GB AMD Polaris GPUs (`RX 590 / gfx803`) — hitting `55.52 t/s` (`128K` code), `82.12 t/s` (`128K` edit), `83.47 t/s` (`32K` edit), `65.16 t/s` (`81K` filled!), `50.09 t/s` (`T=0.0` lossless) / `45.12 t/s` weighted (`41.35–49.99 t/s` across ALL 5 scenarios with opt-in `SPEC_LOSSY_TAU=0.85`), `-18.5%` lower 32K KL divergence via native Vulkan `NVFP4` KV cache, and opt-in zero-VRAM `Tree-GDN` + `Unified CaDDTree`, with `0` register spills and `7/7` Quality Gates passed.**
+> **High-throughput, long-context (`32K–256K`) Vulkan inference stack for Qwen4-35B-A3B MoE on legacy 8 GB AMD Polaris GPUs (`RX 590 / gfx803`) — hitting `43.26 t/s` weighted TG & `74.71%` acceptance across real 100K-context OpenCode sessions (`60.46 t/s` @ 97.3K ctx, `247–286 t/s` PP, `0 kB` swap!) with `Ora-2.6bpw` + `OceanZ DFlash2 MXFP4` (`+5.20 p.p.` pure acceptance vs Sagittarius-A) + `Q8_0` CPU Vision (`0 MiB` VRAM, `--image-min-tokens 1024`), native Vulkan `NVFP4` KV cache (`-18.5%` 32K KL), and opt-in zero-VRAM `Tree-GDN`, with `0` register spills and `7/7` Quality Gates passed.**
 
 [![Engine](https://img.shields.io/badge/Engine-llama.cpp%20%40%200a59041-blue)](https://github.com/ggml-org/llama.cpp)
 [![Backend](https://img.shields.io/badge/Backend-Vulkan%20%2F%20Mesa%20RADV%20ACO-red)](https://docs.mesa3d.org/drivers/radv.html)
@@ -26,7 +26,7 @@ Polaris Quasar v12 combines four open-weight artifacts designed to fit cleanly i
 
 | Component | Artifact | Size | Placement | Purpose |
 |---|---|---:|---|---|
-| **Official Target Model (Ora 2.6bpw)** | [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) (`Ora-2.6bpw`) | `11.87 GB` | Disjoint **VRAM + GTT** (`40/40` zero-sync) | Main 35B-A3B MoE model (`4736 MiB` MoE VRAM cache at `128K`, `96.42%` VRAM hit rate, `39.95 t/s` lossless / `42–55 t/s` @ `tau=0.85`, `247 t/s` 82K PP, `0 MiB` swap) |
+| **Official Target Model (Ora 2.6bpw)** | [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) (`Ora-2.6bpw`) | `11.87 GB` | Disjoint **VRAM + GTT** (`40/40` zero-sync) | Main 35B-A3B MoE model (`4736 MiB` MoE VRAM cache at `128K`, `96.42%` VRAM hit rate, `39.95 t/s` lossless / `43.26 t/s` live 100K weighted @ `tau=0.85`, `247–286 t/s` PP, **`0 kB` swap**) |
 | **Multimodal Vision Encoder (`0 MiB` VRAM)** | [`mmproj-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF) (`qwen3vl_merger`, `224 F32` bit-exact + `27 F16` `ffn_down` + `83 Q8_0`) | `614 MB` (`586 MiB`) | **Host CPU (`--no-mmproj-offload`)** | Full multimodal OCR/spatial vision with **`+0.000 GiB` VRAM overhead** (`--image-min-tokens 1024`, `--cache-ram 2048` zero-swap guard) |
 | **Per-Layer Embeddings (PLE)** | `Qwen4-35B-A3B-ngram-Q4_0.gguf` (bit-exact equivalent across Base, Ora & Swift) | `10.73 GiB` | Host RAM (mmap / CPU lookup) | Qwen4 n-gram PLE table with `0 MiB` VRAM footprint (`Δ PPL = +0.12%` vs BF16) |
 | **Parallel Speculative Drafter** | [`OceanZ/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/OceanZ/Qwen4-35B-A3B-DFlash2) (`oceanz-DFlash2-MXFP4.gguf`, 524K long-context WiSE-FT merge) | `211.0 MiB` (+ `10 MiB` SWA-2048 KV) | **100% GPU VRAM** | 5-block parallel DFlash2 MXFP4 drafter (`+5.20 p.p.` pure lossless acceptance & `+7.6%` TG over Sagittarius-A; `82.28%` acc / `47.83 t/s` at 40K); replaces `blk.40` (`474.7 MiB`) and frees **`+483 MiB` VRAM** |
@@ -251,7 +251,11 @@ SPEC_MODE=mtp ./launchers/run-qwen4-turbo-128k.sh
 
 | Variable | Default | Description |
 |---|---|---|
-| `SPEC_MODE` / `DRAFT_MODEL` | `dflash2` / `Sagittarius-A MXFP4` | 5-block MXFP4 DFlash2 drafter (`210.3 MiB`, frees `+483 MiB` vs `blk.40`); fallback `SPEC_MODE=mtp`. |
+| `SPEC_MODE` / `DRAFT_MODEL` | `dflash2` / `OceanZ DFlash2 MXFP4` | 5-block MXFP4 DFlash2 drafter (`211.0 MiB`, frees `+483 MiB` vs `blk.40`; `+5.20 p.p.` pure lossless acceptance & `+7.6%` TG over Sagittarius-A); fallback `SPEC_MODE=mtp`. |
+| `VISION` / `MMPROJ_OFFLOAD` / `IMAGE_MIN_TOKENS` | `1` / `0` / `1024` | Multimodal `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (`614 MB`) on host CPU (`+0.000 GiB` VRAM, Qwen-VL 1024-token grounding floor); set `VISION=0` for text-only. |
+| `CACHE_RAM` | `2048` (`VISION=1`) / `4096` (`VISION=0`) | Host prompt-cache cap; auto-trimmed to `2048 MiB` (`1536 MiB` on 192K/256K) with CPU Vision to guarantee **`VmSwap = 0 kB`** up to `100K+` context on 16 GB RAM. |
+| `TEMP` / `PRESENCE_PENALTY` / `REPEAT_LAST_N` | `0.6` / `0.35` / `256` | Server-side sampling defaults (prevents clients from inheriting Qwen4 GGUF's `T=1.0` default); synced directly into DFlash2 via `penalty_sync=1`. |
+| `SPEC_LOSSY_TAU` (`EMBER_SPEC_LOSSY_TAU`) | `0.85` (`0` = lossless) | Conservative typical acceptance threshold (`43.26 t/s` live 100K weighted / `74.71%` acc; strictly bypassed under grammar/EOG); set `SPEC_LOSSY_TAU=0` for strict `TVD=0` lossless. |
 | `KV_MODE` / `KV_QUALITY` | `nvfp4` / `0` | Native Vulkan `NVFP4-G16` KV cache (`576 B/cell`, `-18.5%` 32K KL); set `KV_MODE=q4_0` or `KV_QUALITY=1` (`Q8_0/Q4_0`). |
 | `EMBER_DFLASH2_ATTN_TAP` | `1` | Taps `attn_mix.cur` in `qwen4exp.cpp` for Qwen4 DFlash2 (2–3× acceptance lift). |
 | `EMBER_DFLASH2_N_MAX` / `SAM_N_MAX` | `3` / `7` | Decouples DFlash2 parallel width (`3`) from SAM verbatim burst length (`7`). |
@@ -259,10 +263,26 @@ SPEC_MODE=mtp ./launchers/run-qwen4-turbo-128k.sh
 | `TREE_GDN` / `TREE_SWAP` / `TREE_THRESH` / `TREE_MIN_ALT_P` / `TREE_SWAP_RATIO` | `0` / `1` / `0.68` / `0.18` / `1.04` | Opt-in zero-VRAM `Tree-GDN` + Unified `CaDDTree` (`W=3/4` budget-neutral swap; `0` LDS, `+0.000 GiB` VRAM). |
 | `EMBER_SESSION_SAM` / `EMBER_REPO_SAM_DIR` | `1` / unset | Compaction-proof `131K` host-RAM Session-SAM + optional `512K` cross-file Repo-SAM (`0 MiB` VRAM). |
 | `EMBER_SAM_ADAPTIVE` / `EMBER_SAM_GRAMMAR_MASK` | `1` / `1` | Adaptive SAM circuit breaker (eliminates death loops) + grammar-safe SAM filtering. |
-| `SPEC_LOSSY_TAU` (`EMBER_SPEC_LOSSY_TAU`) | `0` (lossless) | Opt-in relaxed typical acceptance threshold (`0.85` hits `45.12 t/s` weighted / `>41 t/s` on all 5 scenarios; strictly bypassed under grammar/EOG). |
-| `EMBER_MOE_HYBRID_GTT` / `EMBER_MOE_WATERFILL` | `1` / `1` | Zero-Sync Disjoint VRAM + GTT Hybrid MoE (`10.40 GB/s`) + marginal-gain water-filling (`warm-profile-v12-ora.bin`). |
+| `EMBER_MOE_HYBRID_GTT` / `EMBER_MOE_WATERFILL` | `1` / `1` | Zero-Sync Disjoint VRAM + GTT Hybrid MoE (`10.40 GB/s`) + marginal-gain water-filling (`warm-profile-v11-ora.bin`). |
 | `EMBER_VK_FUSE_MMID_SWIGLU` / `EMBER_VK_MULTI_ADD` / `EMBER_VK_HC_POST_FUSE` | `1` / `1` / `1` | `40/40` fused MoE SwiGLU + Polaris10 `multi_add_f32` + 3-op Qwen4 `HC_POST_GATE3` fusion (`-408` dispatches/step). |
 | `EMBER_QSA_DIRECT_SPARSE` / `EMBER_VK_FA_SPARSE_PREFILL` / `EMBER_VK_KV_GTT` | `1` / `1` / per-profile | Fixed `8 MiB` compact sparse QSA + constant-time sparse FA prefill + GPU-direct GTT KV placement. |
+
+---
+
+## DFlash2 Drafter Arena & 100K Zero-Swap Production Record (RX 590)
+
+5-way drop-in `211.00 MiB MXFP4` DFlash2 shootout on `Ora-2.6bpw` (`128K`, `NVFP4`, identical prompts):
+
+| # | Drafter (`211 MiB MXFP4`) | Pure DFlash2 Acc (`T=0`, `tau=0`, `SAM=0`) | Pure `wTG` (`tau=0`, `SAM=0`) | 40K Context Acc (`tau=0.85`) | 40K `wTG` (`tau=0.85`) |
+|---|---|---:|---:|---:|---:|
+| 🥇 | **`OceanZ/Qwen4-35B-A3B-DFlash2`** | **`72.98%`** (**`+5.20 p.p.`**) | **`45.18 t/s`** (**`+7.3%`**) | **`82.28%`** (`75.09%` DFlash2) | **`45.47 t/s`** (**`+7.6%`**) |
+| 🥈 | `dari-ai/Qwen4-35B-A3B-DFlash2-Agent` | `70.52%` (`+2.74 p.p.`) | `43.09 t/s` | `82.32%` (`74.34%` DFlash2) | `44.67 t/s` |
+| 🥉 | `shunmoridev/...-OnPolicy-Distill` | `69.75%` (`+1.97 p.p.`) | `44.89 t/s` | `78.94%` (`71.23%` DFlash2) | `44.33 t/s` |
+| 4 | `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B` | `68.88%` (`+1.10 p.p.`) | `44.58 t/s` | `76.59%` (`70.40%` DFlash2) | `44.66 t/s` |
+| 5 | `Betelgeuse-AI/sagittarius-a` *(prev base)* | `67.78%` | `42.09 t/s` | `79.63%` (`70.62%` DFlash2) | `42.25 t/s` |
+
+**Live Production OpenCode Validation (`Ora-2.6bpw` + `OceanZ` + `Q8_0` CPU Vision + `cache_ram=2048` + `temp=0.6` + `tau=0.85`):**
+- **35 consecutive turns / `85,569` generated tokens up to `100,209` occupied context:** **`43.26 t/s`** weighted TG, **`74.71%`** aggregate acceptance (`60.46 t/s` / `92.2%` @ `97.3K` ctx; `54.84 t/s` over an `8,192`-token turn @ `68.8K` ctx), `0` acceptance collapses, `VRAM = 7.475 GiB`, **`VmSwap = 0 kB`**!
 
 ---
 
@@ -301,6 +321,8 @@ polaris-quasar/
 
 - **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — Upstream inference engine & Vulkan backend (`base commit 0a59041a`).
 - **[`Ora Computing`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF)** — `Qwen4-35B-A3B-Ora-2.6bpw` target quantization.
-- **[`Betelgeuse-AI/sagittarius-a`](https://huggingface.co/Betelgeuse-AI/sagittarius-a) & [`Betelgeuse`](https://github.com/Betelgeuse-AI/Betelgeuse)** — `Qwen4-35B-A3B-DFlash2-MXFP4.gguf` drafter & `attn_mix.cur` DFlash2 tap insights.
+- **[`OceanZ/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/OceanZ/Qwen4-35B-A3B-DFlash2)** — 524K long-context WiSE-FT DFlash2 drafter (converted to `211 MiB MXFP4` via `gguf-surgical-quant`).
+- **[`QUASAR-QAT/Qwen4-35B-A3B-GGUF`](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF)** — `mmproj-Qwen4-35B-A3B-Q8_0.gguf` multimodal vision encoder (`0 MiB` VRAM on host CPU).
+- **[`Betelgeuse-AI/sagittarius-a`](https://huggingface.co/Betelgeuse-AI/sagittarius-a) & [`Betelgeuse`](https://github.com/Betelgeuse-AI/Betelgeuse)** — Baseline `Qwen4-35B-A3B-DFlash2-MXFP4.gguf` drafter & `attn_mix.cur` DFlash2 tap insights.
 - **[`simplexai-labs/PolyStrata`](https://github.com/simplexai-labs/PolyStrata)** — `DraftCumTable::Dflash2` priors & `NVFP4` KV cache design references.
 - **License:** [MIT](LICENSE)

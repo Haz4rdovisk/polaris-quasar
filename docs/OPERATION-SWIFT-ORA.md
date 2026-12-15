@@ -171,3 +171,15 @@ Controlled cold-start A/B (`Swift-Ora-2.6bpw`, `1,024` eval tokens on unseen PT-
 |---|---:|---:|---:|---:|---:|
 | `warm-profile-v11-ora.bin` *(397K Ora steps)* | `41.70 t/s` | `35.35 t/s` | `38.52 t/s` | `95.99%` | `4,470` |
 | **`warm-profile-v12-swift-ora.bin` *(2.1K Swift steps)*** | **`43.56 t/s`** | **`36.69 t/s`** | **`40.13 t/s` (`+4.18%`)** | **`96.07%` (`+0.08 p.p.`)** | **`4,218` (`-5.6%`)** |
+
+
+---
+
+## 7. Production Audit & Rollback Disposition (Honest Negative Production Finding)
+
+Following 5 hours of live `60K–100K` agentic OpenCode production use (`246` turns, `279,043` generated tokens), a forensic production audit identified two real regressions under `Swift-Ora-2.6bpw`:
+1. **Severe Speculative Acceptance Collapses (`1.16%` over `8,192` tokens in `task 11024`; `6.85%` over `2,739` tokens in `task 129146`)** at `~85K` context — dropping TG to the target-only floor (`22.4 t/s`), never observed on stock `Ora-2.6bpw`.
+2. **Host-Memory Swap Spill (`2.19 GiB` `VmSwap` at `87K` context)** caused by combining `614 MiB` CPU `mmproj` with `--cache-ram 4096` on 16 GB RAM (independently solved by trimming `CACHE_RAM=2048` when `VISION=1`, which restored `VmSwap = 0 kB` even at `100.2K` context).
+3. **Note on apparent GPU idle stalls / `38.3 t/s` prefill:** Forensically traced to CPU vision encoding (`--no-mmproj-offload`, `~23–29s` per screenshot folded into `prompt eval time`), not a Vulkan stall; pure-text prefill remained `231.6–247 t/s`.
+
+**Final Decision:** Suspended `Swift-Ora-2.6bpw` production promotion (archived intact in `Swift-Ora-2.6bpw-exp/`). Production launchers restored to **`Ora-2.6bpw` + `OceanZ DFlash2 MXFP4` + `Q8_0` CPU Vision (`--image-min-tokens 1024`) + `CACHE_RAM=2048` (`0 kB` swap) + `TEMP=0.6` + `SPEC_LOSSY_TAU=0.85`**, verified at **`43.26 t/s`** weighted TG and **`74.71%`** acceptance across `85,569` live tokens up to `100,209` context with **`VmSwap = 0 kB`**.
